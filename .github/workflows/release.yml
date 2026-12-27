@@ -9,27 +9,45 @@ permissions:
   contents: write
 
 jobs:
-  cli-artifacts:
-    name: Linux + Windows CLI archives
-    runs-on: ubuntu-latest
+  cli-archives:
+    name: CLI + VPN core (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, label: linux-x86_64, target: linux, suffix: "-x86_64", bin: keriosplit-vpn }
+          - { os: ubuntu-24.04-arm, label: linux-aarch64, target: linux, suffix: "-aarch64", bin: keriosplit-vpn }
+          - { os: windows-latest, label: windows-x86_64, target: windows, suffix: "", bin: keriosplit-vpn.exe }
     steps:
       - uses: actions/checkout@v4
-      - name: Package CLI archives
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build keriosplit-vpn
+        run: cargo build --release --manifest-path vpn-core/Cargo.toml
+      - name: Package archive
+        shell: bash
+        env:
+          ARCH_SUFFIX: ${{ matrix.suffix }}
         run: |
           chmod +x scripts/package-cli.sh
-          ./scripts/package-cli.sh all
+          if [ "${{ matrix.target }}" = "linux" ]; then
+            VPN_BIN_LINUX="vpn-core/target/release/${{ matrix.bin }}" ./scripts/package-cli.sh linux
+          else
+            VPN_BIN_WINDOWS="vpn-core/target/release/${{ matrix.bin }}" ./scripts/package-cli.sh windows
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: cli-archives
+          name: cli-${{ matrix.label }}
           path: |
-            dist/keriosplit-*-linux.tar.gz
-            dist/keriosplit-*-windows.zip
+            dist/keriosplit-*-linux*.tar.gz
+            dist/keriosplit-*-windows*.zip
 
   macos-artifacts:
     name: macOS pkg + DMG
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build release packages
         run: make release-macos
       - uses: actions/upload-artifact@v4
@@ -42,7 +60,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [cli-artifacts, macos-artifacts]
+    needs: [cli-archives, macos-artifacts]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +80,7 @@ jobs:
             dist/KerioSplit.pkg
             dist/KerioSplit-Uninstall.pkg
             dist/KerioSplit.dmg
-            dist/keriosplit-*-linux.tar.gz
+            dist/keriosplit-*-linux-*.tar.gz
             dist/keriosplit-*-windows.zip
           generate_release_notes: true
           body: |
@@ -75,17 +93,17 @@ jobs:
             | **KerioSplit.pkg** | macOS install |
             | **KerioSplit-Uninstall.pkg** | macOS remove |
             | **KerioSplit.dmg** | macOS both packages |
-            | **keriosplit-*-linux.tar.gz** | Linux CLI (`ip route`) — early preview |
-            | **keriosplit-*-windows.zip** | Windows CLI — early preview (stub engine) |
+            | **keriosplit-*-linux-x86_64.tar.gz** / **-aarch64.tar.gz** | Linux CLI + `keriosplit-vpn` (preview) |
+            | **keriosplit-*-windows.zip** | Windows CLI + `keriosplit-vpn.exe` (preview, needs `wintun.dll`) |
 
-            macOS: unsigned — right-click → **Open**. Apple Silicon. Best-tested platform.
+            macOS: unsigned — right-click → **Open**. Apple Silicon. Best-tested platform. Includes the built-in Kerio VPN client; the official Kerio client is not required.
 
             ### Please help test Linux & Windows
 
-            Linux and Windows builds are **not tested enough** yet (CI = dry-run + Linux Docker smoke only — not a real Kerio VPN). If you try them, please [open an issue](https://github.com/PeakPy/kerio-split/issues/new/choose) with OS version, what you ran, and what worked or broke. Feedback is required to mature these ports.
+            The built-in VPN client on Linux and Windows is **new and lightly tested** (CI builds and unit-tests it on all three OSes, but real-server testing was done on macOS only). Please [open an issue](https://github.com/PeakPy/kerio-split/issues/new/choose) with OS version, what you ran, and what worked or broke.
 
-            Linux: Python 3.9+ and `iproute2`; `sudo` for apply/restore.
+            Linux: root (or `CAP_NET_ADMIN`), `iproute2`; Python 3.9+ for the route CLI.
 
-            Windows: dry-run / stub until WinAPI engine ships.
+            Windows: run as Administrator and place [`wintun.dll`](https://www.wintun.net/) next to `keriosplit-vpn.exe`.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -6,6 +6,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 DIST="${DIST_DIR:-$ROOT/dist}"
 TARGET="${1:-all}"
+# Optional: prebuilt keriosplit-vpn binaries to bundle (CI sets these).
+VPN_BIN_LINUX="${VPN_BIN_LINUX:-}"
+VPN_BIN_WINDOWS="${VPN_BIN_WINDOWS:-}"
+# Optional archive suffix, e.g. "-x86_64" / "-aarch64".
+ARCH_SUFFIX="${ARCH_SUFFIX:-}"
 
 mkdir -p "$DIST"
 
@@ -47,13 +52,17 @@ EOF
 }
 
 package_linux() {
-  local name="keriosplit-${VERSION}-linux"
+  local name="keriosplit-${VERSION}-linux${ARCH_SUFFIX}"
   local stage="$DIST/${name}"
   rm -rf "$stage" "$DIST/${name}.tar.gz"
   stage_common "$stage"
   cp -R "$ROOT/platforms/linux/keriosplit_linux" "$stage/lib/"
   cp "$ROOT/platforms/linux/README.md" "$stage/README.md"
   write_python_launcher "$stage/bin/keriosplit" "linux"
+  if [[ -n "$VPN_BIN_LINUX" && -f "$VPN_BIN_LINUX" ]]; then
+    cp "$VPN_BIN_LINUX" "$stage/bin/keriosplit-vpn"
+    chmod +x "$stage/bin/keriosplit-vpn"
+  fi
   cat > "$stage/INSTALL.txt" <<TXT
 Kerio Split ${VERSION} — Linux CLI
 
@@ -65,7 +74,13 @@ Requires: Python 3.9+, iproute2 (ip), root for apply/restore.
   sudo keriosplit restore
   keriosplit status
 
-Companion for Kerio Control VPN Client — not a Kerio protocol client.
+Built-in Kerio Control VPN client (if bin/keriosplit-vpn is present):
+
+  bin/keriosplit-vpn probe-cert --server vpn.example.com
+  printf '%s' "\$PASS" | sudo bin/keriosplit-vpn connect --server vpn.example.com \\
+    --username USER --password-stdin --cert-sha256 FINGERPRINT
+
+Independent open-source client; not affiliated with GFI/Kerio.
 TXT
   tar -C "$DIST" -czf "$DIST/${name}.tar.gz" "$name"
   rm -rf "$stage"
@@ -73,13 +88,16 @@ TXT
 }
 
 package_windows() {
-  local name="keriosplit-${VERSION}-windows"
+  local name="keriosplit-${VERSION}-windows${ARCH_SUFFIX}"
   local stage="$DIST/${name}"
   rm -rf "$stage" "$DIST/${name}.zip" "$DIST/${name}.tar.gz"
   stage_common "$stage"
   cp -R "$ROOT/platforms/windows/keriosplit_windows" "$stage/lib/"
   cp "$ROOT/platforms/windows/README.md" "$stage/README.md"
   write_python_launcher "$stage/bin/keriosplit" "windows"
+  if [[ -n "$VPN_BIN_WINDOWS" && -f "$VPN_BIN_WINDOWS" ]]; then
+    cp "$VPN_BIN_WINDOWS" "$stage/bin/keriosplit-vpn.exe"
+  fi
   cat > "$stage/bin/keriosplit.cmd" <<'TXT'
 @echo off
 setlocal
@@ -92,22 +110,23 @@ TXT
   cat > "$stage/INSTALL.txt" <<TXT
 Kerio Split ${VERSION} — Windows CLI (preview)
 
-Route engine is still a stub. Shared config/CLI:
+Shared config/CLI (dry-run only on Windows for now):
 
   set PYTHONPATH=%CD%\\lib
   python -m keriosplit ping --platform dry-run
 
-Real apply/restore needs the WinAPI engine on a Windows host/VM.
+Built-in Kerio Control VPN client (run from an Administrator prompt):
+
+  1. Download wintun.dll (https://www.wintun.net/) and put it next to bin\\keriosplit-vpn.exe
+  2. bin\\keriosplit-vpn.exe probe-cert --server vpn.example.com
+  3. bin\\keriosplit-vpn.exe connect --server vpn.example.com --username USER --cert-sha256 FINGERPRINT
+
+Independent open-source client; not affiliated with GFI/Kerio.
 TXT
   (
     cd "$DIST"
-    if command -v zip >/dev/null 2>&1; then
-      zip -qr "${name}.zip" "$name"
-      echo "Windows archive: $DIST/${name}.zip"
-    else
-      tar -czf "${name}.tar.gz" "$name"
-      echo "Windows archive: $DIST/${name}.tar.gz"
-    fi
+    python3 -m zipfile -c "${name}.zip" "$name"
+    echo "Windows archive: $DIST/${name}.zip"
   )
   rm -rf "$stage"
 }

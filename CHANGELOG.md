@@ -16,6 +16,7 @@ Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- CI builds and tests the VPN core on Linux, macOS and Windows; releases ship `keriosplit-vpn` in the Linux (x86_64/aarch64) and Windows archives
 - Default `connectBackend` is now `builtInKerio`; the old `kerioClient` value is migrated automatically
 - Removed the Accessibility dependency and the official-client launcher
 

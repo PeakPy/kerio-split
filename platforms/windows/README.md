@@ -1,6 +1,6 @@
 # Windows
 
-Route engine stub — not implemented yet. Shared CLI and dry-run work today.
+Built-in Kerio VPN client (`keriosplit-vpn.exe`, Wintun) plus the shared CLI (dry-run). The Python route engine is still a stub; the VPN client installs its own routes.
 
 **Early preview.** This port has **not** been tested enough on real Windows + Kerio setups. Please try the archive (even dry-run) and [send feedback](https://github.com/PeakPy/kerio-split/issues/new/choose) — OS build, Python version, and any errors.
 
@@ -31,7 +31,7 @@ python -m keriosplit ping --platform dry-run
 | Parallels / VMware Fusion | Same idea, paid |
 | Cloud Windows ARM/x64 VM | If local disk is tight |
 
-Until the WinAPI engine exists, use `--platform dry-run` to validate shared config/CLI.
+Use `--platform dry-run` to validate shared config/CLI; use `keriosplit-vpn.exe` for the actual tunnel.
 
 ## Direct Kerio VPN on Windows (`wintun.dll`)
 

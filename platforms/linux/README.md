@@ -6,7 +6,7 @@ CLI route engine for Kerio Split (`ip route`).
 
 ## Release archive
 
-From [Releases](https://github.com/PeakPy/kerio-split/releases) download `keriosplit-*-linux.tar.gz`, or build:
+From [Releases](https://github.com/PeakPy/kerio-split/releases) download `keriosplit-*-linux-x86_64.tar.gz` (or `-aarch64`; includes `bin/keriosplit-vpn`), or build:
 
 ```bash
 make release-linux

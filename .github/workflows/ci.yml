@@ -55,12 +55,22 @@ jobs:
         run: make test-core
 
   vpn-core-tests:
-    name: Built-in Kerio VPN core (Rust)
-    runs-on: ubuntu-latest
+    name: Kerio VPN core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vpn-core
       - name: cargo test
         run: cargo test --manifest-path vpn-core/Cargo.toml
+      - name: cargo build --release
+        run: cargo build --release --manifest-path vpn-core/Cargo.toml
 
   linux-docker-smoke:
     name: Linux route smoke (Docker)
