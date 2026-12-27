@@ -113,7 +113,6 @@ struct OverviewDashboard: View {
                     BrandLogo(size: 56, style: .badge)
                         .overlay {
                             if controller.sessionPhase == .connecting
-                                || controller.sessionPhase == .waitingForPermission
                                 || controller.sessionPhase == .disconnecting {
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .stroke(Color.white.opacity(0.55), lineWidth: 1.5)
@@ -124,7 +123,7 @@ struct OverviewDashboard: View {
                         Text("Kerio Split")
                             .font(.system(size: 26, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
-                        Text("Split tunneling for Kerio Control VPN")
+                        Text("Direct Kerio Control VPN + split tunneling")
                             .font(.system(size: 11, weight: .medium, design: .rounded))
                             .foregroundStyle(.white.opacity(0.7))
                         Text(controller.statusText)
@@ -152,39 +151,27 @@ struct OverviewDashboard: View {
                     Text("One Mac password, then Connect All stays silent.")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(.white.opacity(0.75))
-                } else if controller.waitingForAccessibility || controller.sessionPhase == .waitingForPermission {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Enable Accessibility for Kerio Split — then come back. Connect All continues automatically.")
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .fixedSize(horizontal: false, vertical: true)
-                        VStack(alignment: .leading, spacing: 8) {
-                            Button("Open Accessibility") { controller.grantClickKerio() }
+                } else if controller.sessionPhase == .connecting {
+                    HStack(spacing: 8) {
+                        Button("Cancel connecting") { controller.cancelConnectAll() }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                            .controlSize(.small)
+                        if !controller.builtInState.totpUrl.isEmpty,
+                           let url = URL(string: controller.builtInState.totpUrl) {
+                            Link("Open 2FA Verification", destination: url)
                                 .buttonStyle(.borderedProminent)
                                 .tint(.white)
                                 .foregroundStyle(Brand.deep)
-                            HStack(spacing: 8) {
-                                Button("Relaunch & continue") { controller.relaunchToContinueConnect() }
-                                    .buttonStyle(.bordered)
-                                    .tint(.white)
-                                Button("Cancel") { controller.cancelConnectAll() }
-                                    .buttonStyle(.bordered)
-                                    .tint(.white)
-                            }
+                                .controlSize(.small)
                         }
-                        .controlSize(.small)
                     }
-                } else if controller.sessionPhase == .connecting {
-                    Button("Cancel connecting") { controller.cancelConnectAll() }
-                        .buttonStyle(.bordered)
-                        .tint(.white)
-                        .controlSize(.small)
                 }
 
                 DualActionBar(
                     connectEnabled: controller.canConnectAll,
                     disconnectEnabled: controller.canDisconnectAll,
-                    connecting: controller.sessionPhase == .connecting || controller.sessionPhase == .waitingForPermission,
+                    connecting: controller.sessionPhase == .connecting,
                     disconnecting: controller.sessionPhase == .disconnecting,
                     style: .hero,
                     connectTitle: heroConnectTitle,
@@ -203,7 +190,6 @@ struct OverviewDashboard: View {
 
     private var heroMinHeight: CGFloat {
         if !controller.helperReady { return 280 }
-        if controller.waitingForAccessibility || controller.sessionPhase == .waitingForPermission { return 300 }
         return 228
     }
 
@@ -224,7 +210,6 @@ struct OverviewDashboard: View {
             }
             return "IDLE"
         case .connecting: return "CONNECTING"
-        case .waitingForPermission: return "NEEDS ACCESS"
         case .connected: return controller.isActive ? "ALL ON" : "KERIO ONLY"
         case .disconnecting: return "DISCONNECTING"
         }
@@ -290,10 +275,10 @@ struct OverviewDashboard: View {
                             .controlSize(index == 0 ? .regular : .small)
                         }
                     }
-                    .disabled(controller.isBusy && controller.sessionPhase != .waitingForPermission)
+                    .disabled(controller.isBusy)
                 }
 
-                if controller.sessionPhase == .connecting || controller.sessionPhase == .waitingForPermission
+                if controller.sessionPhase == .connecting
                     || controller.sessionPhase == .disconnecting
                     || (!controller.isActive && (controller.kerioSessionConnected || controller.kerioTunnelSeen)) {
                     ProcessTimeline(steps: controller.processSteps, phase: controller.sessionPhase)
@@ -357,8 +342,8 @@ struct OverviewDashboard: View {
                         controller.refreshHelperStatus(forceLog: true)
                         syncThroughputTargets()
                     }
-                    if !controller.kerioTunnelSeen {
-                        Button("Open Kerio") { controller.openKerioClient() }
+                    if !controller.builtInProfileReady, controller.config.options.connectBackend == .builtInKerio {
+                        Button("Configure server") { onNavigate(.settings) }
                     }
                     if controller.networkSnapshot.conflict {
                         Button("Repair") { controller.repairRoutes() }
@@ -399,7 +384,10 @@ struct OverviewDashboard: View {
                 .foregroundStyle(Brand.muted)
                 .fixedSize(horizontal: false, vertical: true)
             if !controller.networkSnapshot.kerioInterface.isEmpty {
-                Text("Kerio \(controller.networkSnapshot.kerioInterface) · gw \(controller.networkSnapshot.kerioGateway)")
+                let cipherTag = controller.builtInState.isConnected && !controller.builtInState.cipher.isEmpty
+                    ? " · \(controller.builtInState.cipher)"
+                    : ""
+                Text("Kerio \(controller.networkSnapshot.kerioInterface) · gw \(controller.networkSnapshot.kerioGateway)\(cipherTag)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Brand.muted)
             }
@@ -421,9 +409,9 @@ struct OverviewDashboard: View {
         if controller.kerioSessionConnected {
             let label = controller.kerioSessionLabel.isEmpty ? "Kerio" : controller.kerioSessionLabel
             if controller.isActive {
-                return "Session Connected (\(label)) · split ON"
+                return "Connected (\(label)) · split ON"
             }
-            return "Session Connected (\(label)) · tap Apply Split once — Kerio alone is not enough"
+            return "Connected (\(label)) · tap Apply Split once"
         }
         if controller.isActive {
             if controller.networkSnapshot.hasExternalOutbound {
@@ -437,7 +425,10 @@ struct OverviewDashboard: View {
             }
             return "Tunnel interface up · tap Connect All to apply split"
         }
-        return "Kerio session is Disconnected. Connect in Kerio, then Connect All."
+        if let profile = controller.activeKerioProfile, profile.isConfigured {
+            return "Disconnected · ready to dial \(profile.endpointDisplay) directly."
+        }
+        return "Disconnected · configure your Kerio server in Settings, then tap Connect All."
     }
 
     private func miniStat(title: String, value: String) -> some View {
@@ -468,40 +459,32 @@ struct OverviewDashboard: View {
                 SectionLabel(
                     title: "System",
                     subtitle: controller.helperReady
-                        ? "Route helper is passwordless. Connect All opens the official Kerio client."
+                        ? "Route helper is passwordless. Built-in Kerio VPN connects directly over TLS/UDP 4090 — no official client or Accessibility required."
                         : "Install the route helper once — that is the only Mac password prompt."
                 )
 
                 HStack(spacing: 8) {
                     systemPill(title: controller.helperReady ? "Helper ready" : "Helper needed", lit: controller.helperReady)
-                    systemPill(title: controller.canClickKerio ? "Can click Kerio" : "Accessibility off", lit: controller.canClickKerio)
+                    systemPill(title: controller.builtInEngineReady ? "Built-in VPN ready" : "VPN binary missing", lit: controller.builtInEngineReady)
+                    systemPill(
+                        title: controller.builtInProfileReady ? "Server configured" : "Configure server",
+                        lit: controller.builtInProfileReady
+                    )
                     systemPill(title: "\(controller.config.vpnRoutes.count) VPN routes", lit: !controller.config.vpnRoutes.isEmpty)
                 }
 
-                if !controller.canClickKerio {
-                    Text("Enable this copy in Privacy → Accessibility, then Relaunch. An older Kerio Split toggle does not count.")
+                if controller.config.options.connectBackend == .builtInKerio && !controller.builtInProfileReady {
+                    Text("Add your Kerio Control server, Keychain credentials, and pinned TLS certificate in Settings to connect directly.")
                         .font(.system(size: 11))
                         .foregroundStyle(Brand.warn)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(KerioLauncher.runningAppPath)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(Brand.muted)
-                        .textSelection(.enabled)
-                    ButtonRow {
-                        Button("Open Accessibility") { controller.grantClickKerio() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(Brand.deep)
-                        Button("Relaunch") { controller.relaunchApp() }
-                            .buttonStyle(.bordered)
-                    }
                 }
 
                 ButtonRow {
-                    Button("Open Kerio") { controller.openKerioClient() }
-                        .buttonStyle(.bordered)
+                    Button("Configure Kerio VPN") { onNavigate(.settings) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Brand.deep)
                     Button("Recheck helper") { controller.refreshHelperStatus(forceLog: true) }
-                        .buttonStyle(.bordered)
-                    Button("VPN settings") { onNavigate(.settings) }
                         .buttonStyle(.bordered)
                 }
                 .disabled(controller.isBusy)

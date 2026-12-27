@@ -5,6 +5,20 @@ Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-27
+
+### Added
+
+- Built-in, clean-room Kerio Control VPN client (`keriosplit-vpn`, Rust, `vpn-core/`); the official Kerio client is no longer required
+- Protocol description in `docs/protocol-spec.md`
+- Passwords stored in the macOS Keychain; server certificate pinning (SHA-256, trust on first use)
+- Non-secret profile fields can be imported from an existing local Kerio client config
+
+### Changed
+
+- Default `connectBackend` is now `builtInKerio`; the old `kerioClient` value is migrated automatically
+- Removed the Accessibility dependency and the official-client launcher
+
 ## [1.3.8] - 2026-11-04
 
 ### Added

@@ -2,10 +2,10 @@ import Foundation
 
 enum AppScenario: String, Equatable {
     case helperMissing
-    case accessibilityNeeded
+    case engineMissing
+    case profileMissing
     case kerioDown
     case connecting
-    case waitingPermission
     case disconnecting
     case splitHealthy
     case splitWithExternalOutbound
@@ -24,10 +24,8 @@ struct ScenarioAction: Identifiable, Equatable {
 
     enum Kind: Equatable {
         case installHelper
-        case openAccessibility
         case connectAll
         case disconnectAll
-        case openKerio
         case repairRoutes
         case openOutbound
         case openSettings
@@ -55,9 +53,10 @@ struct ScenarioPresentation: Equatable {
 enum ScenarioEngine {
     static func evaluate(
         helperReady: Bool,
-        canClickKerio: Bool,
+        builtInEngineReady: Bool,
+        builtInProfileReady: Bool,
+        connectBackend: ConnectBackend,
         sessionPhase: SessionPhase,
-        waitingForAccessibility: Bool,
         isActive: Bool,
         snapshot: NetworkSnapshot,
         outboundMode: OutboundMode,
@@ -75,24 +74,13 @@ enum ScenarioEngine {
             )
         }
 
-        if sessionPhase == .waitingForPermission || waitingForAccessibility {
-            return ScenarioPresentation(
-                scenario: .waitingPermission,
-                title: "Waiting for Accessibility",
-                detail: "Enable Kerio Split in Privacy → Accessibility. Connect All continues automatically.",
-                tone: .warn,
-                actions: [
-                    .init(id: "ax", title: "Open Accessibility", kind: .openAccessibility),
-                    .init(id: "cancel", title: "Cancel", kind: .cancelConnect)
-                ]
-            )
-        }
-
         if sessionPhase == .connecting {
             return ScenarioPresentation(
                 scenario: .connecting,
                 title: "Connecting",
-                detail: "Starting Kerio, waiting for the tunnel, then applying split.",
+                detail: connectBackend == .builtInKerio
+                    ? "Connecting directly to Kerio Control (AES-128-GCM), then applying split routes."
+                    : "Starting VPN tunnel, then applying split routes.",
                 tone: .info,
                 actions: [.init(id: "cancel", title: "Cancel", kind: .cancelConnect)]
             )
@@ -102,7 +90,7 @@ enum ScenarioEngine {
             return ScenarioPresentation(
                 scenario: .disconnecting,
                 title: "Disconnecting",
-                detail: "Restoring LAN routes, then stopping the VPN session.",
+                detail: "Restoring LAN routes, then stopping the VPN tunnel.",
                 tone: .info,
                 actions: []
             )
@@ -111,12 +99,12 @@ enum ScenarioEngine {
         if tunnelHealth == .stale, isActive || snapshot.kerioSessionConnected {
             return ScenarioPresentation(
                 scenario: .tunnelStale,
-                title: "Kerio looks connected, but it is not",
-                detail: "Kerio still reports Connected, but your VPN network no longer answers. Reconnect to bring it back.",
+                title: "Kerio tunnel is not responding",
+                detail: "The tunnel is up, but your VPN network no longer answers. Reconnect to bring it back.",
                 tone: .danger,
                 actions: [
                     .init(id: "reconnect", title: "Reconnect", kind: .reconnect),
-                    .init(id: "kerio", title: "Open Kerio", kind: .openKerio)
+                    .init(id: "disc", title: "Disconnect All", kind: .disconnectAll)
                 ]
             )
         }
@@ -174,11 +162,11 @@ enum ScenarioEngine {
             return ScenarioPresentation(
                 scenario: .outboundBuiltIn,
                 title: "Outbound up · Kerio needed",
-                detail: "Outbound “\(name)” is connected. Connect Kerio (or Connect All) for corporate CIDRs.",
+                detail: "Outbound “\(name)” is connected. Tap Connect All to start the Kerio tunnel for corporate CIDRs.",
                 tone: .warn,
                 actions: [
                     .init(id: "connect", title: "Connect All", kind: .connectAll),
-                    .init(id: "kerio", title: "Open Kerio", kind: .openKerio)
+                    .init(id: "settings", title: "Kerio VPN Settings", kind: .openSettings)
                 ]
             )
         }
@@ -210,45 +198,50 @@ enum ScenarioEngine {
         }
 
         if !snapshot.hasKerioTunnel {
-            if !canClickKerio {
+            if connectBackend == .builtInKerio && !builtInEngineReady {
                 return ScenarioPresentation(
-                    scenario: .accessibilityNeeded,
-                    title: "Ready when Accessibility is on",
-                    detail: "Helper is installed. Enable Accessibility so Connect All can click Kerio, or open Kerio yourself.",
+                    scenario: .engineMissing,
+                    title: "Built-in VPN engine missing",
+                    detail: "The keriosplit-vpn helper binary was not found in the app bundle. Rebuild or reinstall Kerio Split.",
+                    tone: .danger,
+                    actions: [.init(id: "settings", title: "Open Settings", kind: .openSettings)]
+                )
+            }
+            if connectBackend == .builtInKerio && !builtInProfileReady {
+                return ScenarioPresentation(
+                    scenario: .profileMissing,
+                    title: "Configure your Kerio server",
+                    detail: "Add your Kerio Control server, credentials, and pinned TLS certificate in Settings — no official Kerio client needed.",
                     tone: .warn,
-                    actions: [
-                        .init(id: "ax", title: "Open Accessibility", kind: .openAccessibility),
-                        .init(id: "kerio", title: "Open Kerio", kind: .openKerio),
-                        .init(id: "connect", title: "Connect All", kind: .connectAll)
-                    ]
+                    actions: [.init(id: "settings", title: "Configure Kerio VPN", kind: .openSettings)]
                 )
             }
             return ScenarioPresentation(
                 scenario: .kerioDown,
-                title: snapshot.kerioDaemonRunning ? "Kerio not connected" : "Kerio tunnel down",
-                detail: snapshot.kerioDaemonRunning
-                    ? "Kerio daemon is running but scutil shows Disconnected. Connect from the Kerio menu bar, then come back."
-                    : "Connect All starts the official client, waits for the tunnel, then applies split.",
+                title: "Ready to connect",
+                detail: connectBackend == .builtInKerio
+                    ? "Connect All opens a native Kerio Control tunnel directly and routes only your configured VPN targets through it."
+                    : "Connect All starts your configured VPN profile and applies split routes.",
                 tone: .neutral,
                 actions: [
                     .init(id: "connect", title: "Connect All", kind: .connectAll),
-                    .init(id: "kerio", title: "Open Kerio", kind: .openKerio)
+                    .init(id: "settings", title: "Kerio VPN Settings", kind: .openSettings)
                 ]
             )
         }
 
         // Tunnel / session up but split off — one more tap finishes the job.
         let sessionNote = snapshot.kerioSessionConnected
-            ? "Kerio session Connected\(snapshot.kerioSessionLabel.isEmpty ? "" : " (\(snapshot.kerioSessionLabel))"). "
+            ? "Kerio tunnel up\(snapshot.kerioSessionLabel.isEmpty ? "" : " (\(snapshot.kerioSessionLabel))"). "
             : ""
         let ifaceReady = snapshot.readyForSplitApply
         return ScenarioPresentation(
             scenario: .idleReady,
             title: ifaceReady ? "One tap left — apply split" : "Kerio connecting — waiting for tunnel IP",
             detail: snapshot.fullTunnelHijack
-                ? "\(sessionNote)Kerio is full-tunnel right now. Apply Split restores LAN for everything except your VPN routes."
+                ? "\(sessionNote)Full-tunnel hijack detected. Apply Split restores LAN for everything except your VPN routes."
                 : ifaceReady
-                    ? "\(sessionNote)Tunnel \(snapshot.kerioInterface) is ready. Kerio alone is not enough — Apply Split pins only your corporate CIDRs."
+                    ? "\(sessionNote)Tunnel \(snapshot.kerioInterface) is ready. Apply Split pins only your corporate CIDRs."
                     : "\(sessionNote)Session is up but the tunnel address is not ready yet. Wait a moment, then tap Apply Split once.",
             tone: .warn,
             actions: [

@@ -16,17 +16,31 @@ enum AppearanceMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// How Connect All brings a tunnel up. Kerio proprietary protocol is never spoken here.
+/// How Connect All brings a Kerio VPN tunnel up.
 enum ConnectBackend: String, Codable, CaseIterable, Identifiable {
-    case kerioClient
+    case builtInKerio
     case systemVPN
     case openvpnProfile
 
     var id: String { rawValue }
 
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case "builtInKerio", "kerioClient":
+            self = .builtInKerio
+        case "systemVPN":
+            self = .systemVPN
+        case "openvpnProfile":
+            self = .openvpnProfile
+        default:
+            self = .builtInKerio
+        }
+    }
+
     var title: String {
         switch self {
-        case .kerioClient: return "Kerio Control VPN Client"
+        case .builtInKerio: return "Built-in Kerio VPN (direct)"
         case .systemVPN: return "macOS VPN (IPsec / IKEv2)"
         case .openvpnProfile: return "OpenVPN profile"
         }
@@ -34,8 +48,8 @@ enum ConnectBackend: String, Codable, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .kerioClient:
-            return "Starts official Kerio client, then split. Kerio Split cannot log in or speak Kerio’s protocol."
+        case .builtInKerio:
+            return "Connects directly to Kerio Control (TCP/UDP 4090, AES-128-GCM) via the built-in keriosplit-vpn engine. No official Kerio client required."
         case .systemVPN:
             return "Starts a System Settings L2TP/IPsec VPN via scutil (GFI: article 118441). Admin must enable IPsec on Kerio Control."
         case .openvpnProfile:
@@ -85,7 +99,7 @@ struct AppConfig: Codable, Equatable {
             launchAtLogin: false,
             showMenuBar: true,
             notifyOnChange: true,
-            connectBackend: .kerioClient,
+            connectBackend: .builtInKerio,
             systemVPNName: "",
             openvpnConfigPath: "",
             kerioInterface: "",
@@ -147,7 +161,7 @@ struct AppConfig: Codable, Equatable {
             launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
             showMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showMenuBar) ?? true
             notifyOnChange = try c.decodeIfPresent(Bool.self, forKey: .notifyOnChange) ?? true
-            connectBackend = try c.decodeIfPresent(ConnectBackend.self, forKey: .connectBackend) ?? .kerioClient
+            connectBackend = try c.decodeIfPresent(ConnectBackend.self, forKey: .connectBackend) ?? .builtInKerio
             systemVPNName = try c.decodeIfPresent(String.self, forKey: .systemVPNName) ?? ""
             openvpnConfigPath = try c.decodeIfPresent(String.self, forKey: .openvpnConfigPath) ?? ""
             kerioInterface = try c.decodeIfPresent(String.self, forKey: .kerioInterface) ?? ""

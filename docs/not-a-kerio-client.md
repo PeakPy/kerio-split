@@ -1,23 +1,29 @@
-# Why Kerio Split is not a Kerio VPN client
+# Built-in Kerio Control VPN Client (Clean-Room Implementation)
 
-GFI’s VPN article catalog ([section 9815](https://support.keriocontrol.gfi.com/en-us/section/9815-articles)) documents **three** ways onto a Kerio Control network: proprietary **Kerio VPN**, **IPsec/L2TP**, and **OpenVPN**. There is **no protocol spec** and **no supported third-party Kerio VPN protocol client**.
+Earlier versions of Kerio Split acted only as a split-routing wrapper around the official Kerio Control VPN Client because GFI does not publish a wire specification for the proprietary Kerio VPN protocol.
 
-| Fact | Source |
+Starting with `vpn-core/` (`keriosplit-vpn`), Kerio Split now includes a **clean-room, open-source Rust implementation** of the Kerio Control VPN wire protocol (versions 1–4, TCP/UDP port **4090**, TLS control channel + **AES-128-GCM** UDP data channel).
+
+**You no longer need the official Kerio Control VPN Client installed** — nor macOS Accessibility / System Events automation.
+
+## Protocol & Security Properties
+
+Full wire-protocol specification: [protocol-spec.md](protocol-spec.md).
+
+| Property | Implementation |
 | --- | --- |
-| Kerio VPN uses TCP+UDP **4090**; TLS control + AES-GCM data | [118520](https://support.keriocontrol.gfi.com/article/118520-configuring-vpn-server-interface), [118409](https://support.keriocontrol.gfi.com/article/118409-kerio-vpn-cipher-algorithm), [118249](https://support.keriocontrol.gfi.com/article/118249-kerio-vpn-client-specifications) |
-| UDP data plane; “UDP CONNECT not received” if blocked | [118366](https://support.keriocontrol.gfi.com/article/118366-unable-to-establish-data-tunnel-udp-traffic-is-probably-blocked) |
-| `libkvnet` is LGPL **virtual NIC**, not the handshake | [118590](https://support.keriocontrol.gfi.com/article/118590-configuring-kerio-control-vpn-client-for-linux) |
-| **Linux** connects via `/etc/init.d/kerio-kvc start` + `/etc/kerio-kvc.conf` | [118590](https://support.keriocontrol.gfi.com/article/118590-configuring-kerio-control-vpn-client-for-linux) |
-| Linux GUIs such as [YAKG](https://github.com/AlirezaAzadbakht/yakg) wrap that official service. They are **not** Kerio protocol clients | YAKG README |
-| **macOS** connects in the GUI; no public connect CLI equivalent to `kerio-kvc` | [118581](https://support.keriocontrol.gfi.com/article/118581-configuring-kerio-control-vpn-client-in-macos), [118400](https://support.keriocontrol.gfi.com/article/118400-kerio-vpn-client-persistent-connection) |
-| macOS `user.cfg` fields: `server`, `username`, `password`, `savePassword`, `persistent` | [118595](https://support.keriocontrol.gfi.com/article/118595-deleting-kerio-control-vpn-client-entries-on-macos) |
-| `launchctl load com.kerio.kvpncsvc.plist` starts the **service**, not a tunnel | [118565](https://support.keriocontrol.gfi.com/article/118565-kerio-control-vpn-client-service-is-not-running-on-mac) |
-| Admin JSON-RPC configures the **appliance**, not a laptop VPN session | [API sample](https://manuals.gfi.com/en/kerio/api/control/reference/sample_communication.html) |
+| Control plane | TCP `4090` over TLS (`rustls`), binary framing (`0x4B`, LE length, opcode) |
+| Server authentication | Mandatory **SHA-256** (or legacy MD5) leaf certificate fingerprint pinning before sending credentials (`probe-cert` → user verification → pin) |
+| Data plane | UDP `4090`, **AES-128-GCM** exclusively (12-byte random IV, 16-byte tag, 64-packet replay window, dual-slot seamless key rotation) |
+| Credentials | macOS login Keychain (`KeychainHelper.swift`); passed to root `keriosplit-vpn` via an ephemeral `0600` config file unlinked immediately on read (`--ephemeral-config`) |
+| Tunnel interfaces | Native `utun` on macOS, `/dev/net/tun` (`kerio0`) on Linux, `wintun.dll` on Windows |
+| Split tunneling | Native — `keriosplit-vpn` never installs full-tunnel `0.0.0.0/1` + `128.0.0.0/1` hijack routes; only configured VPN routes are routed into the tunnel |
 
-Kerio Split therefore:
+## Alternative Backends Still Supported
 
-1. Opens the official Kerio client (or a real IPsec/OpenVPN profile), then waits for a tunnel
-2. Can set documented `savePassword` / `persistent` flags in `user.cfg` (never the password blob)
-3. Applies split routes after a real tunnel exists
+If your Kerio Control appliance also exposes standard VPN protocols, Kerio Split still supports:
 
-You **cannot** uninstall Kerio Control VPN Client and still use proprietary Kerio VPN from this app.
+1. **Built-in Kerio VPN (default)** — direct connection via `keriosplit-vpn`
+2. **macOS System VPN (L2TP/IPsec / IKEv2)** — via `scutil --nc`
+3. **OpenVPN (`.ovpn`)** — exported from Kerio Control 9.5+ user portal (`:4081`)
+

@@ -296,7 +296,6 @@ struct AppearancePicker: View {
 enum SessionPhase: String, Equatable {
     case idle
     case connecting
-    case waitingForPermission
     case connected
     case disconnecting
 }

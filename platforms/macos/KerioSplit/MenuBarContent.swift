@@ -51,13 +51,6 @@ struct MenuBarContent: View {
                 .disabled(controller.isBusy)
             }
 
-            if !controller.kerioTunnelSeen {
-                Button("Open Kerio VPN Client") {
-                    controller.openKerioClient()
-                }
-                .disabled(controller.isBusy)
-            }
-
             if updater.hasUpdate, let r = updater.release {
                 Button("Update available — v\(r.version)") {
                     NotificationCenter.default.post(name: .kerioSplitNavigate, object: AppSection.settings)
@@ -123,7 +116,7 @@ enum AppWindows {
         alert.informativeText = """
         Version \(version)
 
-        Companion for Kerio Control VPN — applies split routes after a real tunnel is up. Not a Kerio protocol client.
+        Direct Kerio Control VPN client and split-tunnel manager — connects over TLS/UDP 4090 (AES-128-GCM) via a built-in Rust engine and routes only your configured VPN targets through the tunnel.
         """
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")

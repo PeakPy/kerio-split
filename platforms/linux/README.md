@@ -35,10 +35,22 @@ make test-linux-docker
 
 This does **not** install Kerio VPN Client. It creates a dummy `kvnet0`, fakes full-tunnel hijack routes, runs `apply` / `restore`, and checks the routing table.
 
-## Real Kerio on Linux
+## Direct Kerio VPN on Linux (no `kerio-kvc` needed)
 
-Use a small VM (Ubuntu Server) or bare metal:
+Build the native Rust engine (`vpn-core/`) which opens `/dev/net/tun` (`kerio0`) directly:
 
-1. Install [Kerio Control VPN Client for Linux](https://support.keriocontrol.gfi.com/article/118590-configuring-kerio-control-vpn-client-for-linux)
-2. Connect with `kerio-kvc`
-3. `sudo ./bin/keriosplit apply --config /path/to/config.json -v`
+```bash
+make build-vpn-core
+./vpn-core/target/release/keriosplit-vpn probe-cert --server vpn.company.com --port 4090
+KERIO_VPN_PASSWORD='...' sudo -E ./vpn-core/target/release/keriosplit-vpn connect \
+  --server vpn.company.com \
+  --username alice \
+  --cert-sha256 "AA:BB:..." \
+  --routes 192.168.70.0/24
+```
+
+You can also use the Python split-route CLI against an active `kerio0` / `kvnet0` tunnel:
+
+```bash
+sudo ./bin/keriosplit apply --config /path/to/config.json -v
+```

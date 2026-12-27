@@ -330,14 +330,49 @@ primary_network_service() {
   '
 }
 
+builtin_vpn_field() {
+  local field="$1"
+  local state_json="$SUPPORT/BuiltIn/state.json"
+  [[ -f "$state_json" ]] || return 1
+  /usr/bin/python3 - "$state_json" "$field" <<'PY' 2>/dev/null || true
+import json, os, sys
+path, field = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        data = json.load(f)
+    if data.get("state") != "connected":
+        sys.exit(0)
+    pid = int(data.get("pid") or 0)
+    if pid > 0:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            sys.exit(0)
+        except PermissionError:
+            pass
+    val = str(data.get(field) or "").strip()
+    if val:
+        print(val)
+except Exception:
+    pass
+PY
+}
+
 detect_vpn_interface() {
-  local pinned from_route ifc inet
+  local pinned builtin_if from_route ifc inet
   pinned="$(json_opt_str kerioInterface || true)"
   if [[ -n "$pinned" ]]; then
     if ifconfig "$pinned" 2>/dev/null | grep -q 'inet '; then
       echo "$pinned"; return 0
     fi
     log "pinned iface $pinned has no IPv4 — falling back to auto-detect"
+  fi
+  # Built-in keriosplit-vpn engine state takes precedence when live.
+  builtin_if="$(builtin_vpn_field interface || true)"
+  if [[ -n "$builtin_if" ]] && ! iface_ignored "$builtin_if"; then
+    if ifconfig "$builtin_if" 2>/dev/null | grep -q 'inet '; then
+      echo "$builtin_if"; return 0
+    fi
   fi
   # Prefer saved VPN_IF from last apply if still up and not ignored
   load_state
@@ -373,10 +408,14 @@ detect_vpn_interface() {
 }
 
 detect_vpn_gateway() {
-  local pinned gw ifc inet
+  local pinned builtin_gw gw ifc inet
   pinned="$(json_opt_str kerioGateway || true)"
   if [[ -n "$pinned" ]]; then
     echo "$pinned"; return 0
+  fi
+  builtin_gw="$(builtin_vpn_field gateway || true)"
+  if [[ -n "$builtin_gw" ]]; then
+    echo "$builtin_gw"; return 0
   fi
   gw="$(vpn_fulltunnel_gateway || true)"
   [[ -n "$gw" ]] && { echo "$gw"; return 0; }
@@ -686,6 +725,90 @@ cmd_outbound_stop() {
   echo "outbound=stopped"
 }
 
+# --- Built-in Kerio Control VPN engine (keriosplit-vpn) — requires root for utun ---
+cmd_vpn_start() {
+  need_root
+  local bin="${1:-}"
+  local cfg="${2:-}"
+  [[ -n "$bin" && -x "$bin" ]] || die "vpn-start: binary missing or not executable: ${bin:-?}"
+  [[ -n "$cfg" && -f "$cfg" ]] || die "vpn-start: config missing: ${cfg:-?}"
+
+  local vpndir="$SUPPORT/BuiltIn"
+  mkdir -p "$vpndir"
+  chmod 700 "$vpndir" 2>/dev/null || true
+
+  cmd_vpn_stop --keep-config >/dev/null 2>&1 || true
+
+  chmod 600 "$cfg" 2>/dev/null || true
+  local state_json="$vpndir/state.json"
+  local logfile="$vpndir/keriosplit-vpn.log"
+  local pidfile="$vpndir/keriosplit-vpn.pid"
+  rm -f "$state_json" "$logfile"
+
+  (
+    umask 022
+    nohup "$bin" connect --config "$cfg" --ephemeral-config --state-file "$state_json" >"$logfile" 2>&1 &
+    echo $! >"$pidfile"
+  )
+  local pid
+  pid="$(tr -d '[:space:]' <"$pidfile" 2>/dev/null || true)"
+  if [[ -n "${SUDO_USER:-}" ]]; then
+    chown "${SUDO_USER}:staff" "$vpndir" "$pidfile" "$logfile" 2>/dev/null || true
+  fi
+
+  sleep 0.35
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    if [[ -n "${SUDO_USER:-}" && -f "$state_json" ]]; then
+      chown "${SUDO_USER}:staff" "$state_json" 2>/dev/null || true
+    fi
+    log "vpn: running pid=$pid"
+    echo "vpn=running pid=$pid"
+    return 0
+  fi
+
+  echo "vpn=failed" >&2
+  if [[ -f "$logfile" ]]; then
+    tail -n 30 "$logfile" >&2 || true
+  fi
+  rm -f "$pidfile" "$cfg"
+  exit 1
+}
+
+cmd_vpn_stop() {
+  need_root
+  local keep_cfg=0
+  [[ "${1:-}" == "--keep-config" ]] && keep_cfg=1
+  local vpndir="$SUPPORT/BuiltIn"
+  local pidfile="$vpndir/keriosplit-vpn.pid"
+  local state_json="$vpndir/state.json"
+  local runtime_cfg="$vpndir/runtime-config.json"
+
+  if [[ -f "$pidfile" ]]; then
+    local pid
+    pid="$(tr -d '[:space:]' <"$pidfile" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true
+      local tries=0
+      while kill -0 "$pid" 2>/dev/null && [[ "$tries" -lt 15 ]]; do
+        sleep 0.1
+        tries=$((tries + 1))
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "$pidfile"
+  fi
+  pkill -f "keriosplit-vpn connect" 2>/dev/null || true
+  if [[ "$keep_cfg" -eq 0 ]]; then
+    rm -f "$runtime_cfg"
+  fi
+  if [[ -n "${SUDO_USER:-}" && -f "$state_json" ]]; then
+    chown "${SUDO_USER}:staff" "$state_json" 2>/dev/null || true
+  fi
+  echo "vpn=stopped"
+}
+
 main() {
   case "${1:-}" in
     capture) cmd_capture ;;
@@ -695,7 +818,9 @@ main() {
     guard) cmd_guard ;;
     outbound-start) shift; cmd_outbound_start "$@" ;;
     outbound-stop) cmd_outbound_stop ;;
-    *) echo "Usage: sudo $0 capture|apply|restore|status|guard|outbound-start|outbound-stop"; exit 1 ;;
+    vpn-start) shift; cmd_vpn_start "$@" ;;
+    vpn-stop) cmd_vpn_stop ;;
+    *) echo "Usage: sudo $0 capture|apply|restore|status|guard|outbound-start|outbound-stop|vpn-start|vpn-stop"; exit 1 ;;
   esac
 }
 

@@ -21,6 +21,7 @@ if [[ -z "$USER_NAME" || "$USER_NAME" == "root" ]]; then
   USER_NAME="${SUDO_USER:-}"
 fi
 
+pkill -f "keriosplit-vpn connect" >/dev/null 2>&1 || true
 killall KerioSplit >/dev/null 2>&1 || true
 sleep 0.4
 killall -9 KerioSplit >/dev/null 2>&1 || true

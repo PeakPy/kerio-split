@@ -31,7 +31,25 @@ if [[ "${1:-}" == "--app-only" ]]; then
 fi
 
 rm -rf "$STAGE"
-mkdir -p "$MACOS" "$RES" "$BUNDLE/Scripts" "$BUNDLE/Config" "$BUNDLE/Assets"
+mkdir -p "$MACOS" "$RES" "$BUNDLE/Scripts" "$BUNDLE/Config" "$BUNDLE/Assets" "$BUNDLE/Helpers"
+
+# Build built-in clean-room Kerio Control VPN engine (Rust vpn-core)
+VPN_CORE_DIR="$REPO/vpn-core"
+VPN_CORE_BIN="$VPN_CORE_DIR/target/release/keriosplit-vpn"
+if [[ -f "$VPN_CORE_DIR/Cargo.toml" ]]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+  if command -v cargo >/dev/null 2>&1; then
+    echo "Building keriosplit-vpn (Rust)…"
+    cargo build --release --manifest-path "$VPN_CORE_DIR/Cargo.toml"
+  fi
+fi
+if [[ -x "$VPN_CORE_BIN" ]]; then
+  cp "$VPN_CORE_BIN" "$BUNDLE/Helpers/keriosplit-vpn"
+  chmod +x "$BUNDLE/Helpers/keriosplit-vpn"
+else
+  echo "ERROR: keriosplit-vpn binary not found at $VPN_CORE_BIN (install Rust/cargo to build vpn-core)" >&2
+  exit 1
+fi
 
 cp "$REPO/assets/branding/logo/app-icon-1024.png" "$APP_SRC/Resources/AppLogo.png" 2>/dev/null || true
 cp "$REPO/assets/branding/logo/app-mark.png" "$APP_SRC/Resources/AppMark.png" 2>/dev/null || true
@@ -96,9 +114,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Kerio Split uses System Events to click Connect or Disconnect in the official Kerio VPN Client, and asks once for your Mac password to install the route helper.</string>
-	<key>NSAccessibilityUsageDescription</key>
-	<string>Kerio Split clicks Connect or Disconnect in the official Kerio VPN Client menu extra, then applies or restores split. It does not implement the Kerio VPN protocol.</string>
+	<string>Kerio Split asks once for your Mac password to install the passwordless route helper.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 Kerio Split contributors</string>
 </dict>
@@ -116,8 +132,10 @@ swiftc -parse-as-library \
   "$APP_SRC/ResourceMonitor.swift" \
   "$APP_SRC/TunnelController.swift" \
   "$APP_SRC/UpdateManager.swift" \
-  "$APP_SRC/KerioLauncher.swift" \
-  "$APP_SRC/KerioClientConfig.swift" \
+  "$APP_SRC/KeychainHelper.swift" \
+  "$APP_SRC/BuiltInKerioModels.swift" \
+  "$APP_SRC/BuiltInKerioManager.swift" \
+  "$APP_SRC/BuiltInKerioCard.swift" \
   "$APP_SRC/StandardVPN.swift" \
   "$APP_SRC/Brand.swift" \
   "$APP_SRC/AppConfig.swift" \
@@ -140,9 +158,9 @@ swiftc -parse-as-library \
   -framework SwiftUI \
   -framework AppKit \
   -framework Foundation \
+  -framework Security \
   -framework ServiceManagement \
   -framework UserNotifications \
-  -framework ApplicationServices \
   -framework Network \
   -O
 

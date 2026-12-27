@@ -25,7 +25,7 @@ class SplitConfig:
     remove_full_tunnel: bool = True
     restore_lan_default: bool = True
     custom_dns: List[str] = field(default_factory=list)
-    connect_backend: str = "kerioClient"
+    connect_backend: str = "builtInKerio"
     path: Optional[Path] = None
 
     @classmethod
@@ -43,13 +43,17 @@ class SplitConfig:
         if not isinstance(opts, dict):
             raise ConfigError("options must be an object")
 
+        raw_backend = str(opts.get("connectBackend") or "builtInKerio")
+        if raw_backend == "kerioClient":
+            raw_backend = "builtInKerio"
+
         cfg = cls(
             vpn_routes=_normalize_routes(raw.get("vpnRoutes") or []),
             bypass_routes=_normalize_routes(raw.get("bypassRoutes") or []),
             remove_full_tunnel=bool(opts.get("removeFullTunnel", True)),
             restore_lan_default=bool(opts.get("restoreLanDefault", True)),
             custom_dns=[str(x).strip() for x in (opts.get("customDns") or []) if str(x).strip()],
-            connect_backend=str(opts.get("connectBackend") or "kerioClient"),
+            connect_backend=raw_backend,
             path=path,
         )
         cfg.validate()

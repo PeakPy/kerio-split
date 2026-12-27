@@ -347,45 +347,7 @@ struct ContentView: View {
                 }
 
                 SurfaceCard {
-                    VStack(alignment: .leading, spacing: 12) {
-                        SectionLabel(
-                            title: "Kerio Control VPN Client",
-                            subtitle: "Connect All starts the official Kerio client, then split. Persistent writes only documented user.cfg flags (savePassword / persistent) — never the password blob. Not enabled by default."
-                        )
-
-                        Text(controller.kerioSaved.statusLine)
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundStyle(Brand.ink)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        if !controller.kerioSaved.canEnablePersistent, controller.kerioSaved.configExists {
-                            Text("Check Save password in Kerio, connect once, then enable persistent here.")
-                                .font(.system(size: 11))
-                                .foregroundStyle(Brand.warn)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        ButtonRow {
-                            if controller.kerioSaved.persistent {
-                                Button("Disable persistent") {
-                                    controller.setKerioPersistent(false)
-                                }
-                                .buttonStyle(.bordered)
-                            } else {
-                                Button("Enable persistent") {
-                                    controller.setKerioPersistent(true)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(Brand.deep)
-                                .disabled(!controller.kerioSaved.canEnablePersistent)
-                            }
-                            Button("Open Kerio") {
-                                controller.openKerioClient()
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .disabled(controller.isBusy)
-                    }
+                    BuiltInKerioCard(controller: controller)
                 }
 
                 SurfaceCard {
@@ -625,7 +587,7 @@ struct ContentView: View {
                         Text("Kerio Split \(controller.appVersion)")
                             .font(.system(size: 13, weight: .semibold, design: .rounded))
                             .foregroundStyle(Brand.ink)
-                        Text("Companion for Kerio Control VPN — applies split routes after a real tunnel is up. Not a Kerio protocol client.")
+                        Text("Direct Kerio Control VPN client and split-tunnel manager — connects over TLS/UDP 4090 (AES-128-GCM) via a built-in Rust engine and routes only your configured VPN targets through the tunnel.")
                             .font(.system(size: 12))
                             .foregroundStyle(Brand.muted)
                             .fixedSize(horizontal: false, vertical: true)

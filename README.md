@@ -2,14 +2,14 @@
 
 <img src="assets/branding/banner-hero.png" alt="Kerio Split" width="100%">
 
-**Cross-platform split tunneling companion for Kerio Control VPN.**
+**Direct, open-source Kerio Control VPN client and split-tunnel manager.**
 
-Kerio’s official client often installs full-tunnel routes (`0.0.0.0/1` + `128.0.0.0/1`). Kerio Split waits for a real tunnel, then replaces that with **only the routes you configure** — so LAN and the rest of the internet stay local.
+Kerio Split connects **directly** to Kerio Control VPN servers (TCP/UDP `4090`, TLS control + **AES-128-GCM** data) via a built-in clean-room Rust engine (`vpn-core/` → `keriosplit-vpn`) and routes **only the networks you configure** through the VPN — no official Kerio Control VPN Client and no macOS Accessibility permissions required.
 
 | | |
 | --- | --- |
-| **What it is** | Route companion after the official VPN client is up |
-| **What it is not** | A Kerio protocol client ([why](docs/not-a-kerio-client.md)) |
+| **What it is** | Standalone Kerio Control VPN client + split-tunnel router ([protocol spec](docs/protocol-spec.md)) |
+| **Security** | Mandatory SHA-256 certificate pinning, AES-128-GCM only, macOS Keychain passwords |
 | **Platforms** | macOS · Linux · Windows |
 | **License** | [MIT](LICENSE) |
 
@@ -23,15 +23,13 @@ Kerio’s official client often installs full-tunnel routes (`0.0.0.0/1` + `128.
 
 | Platform | Deliverable | Maturity | Notes |
 | --- | --- | --- | --- |
-| **macOS** | Native SwiftUI app + menu bar | **Stable** | Connect All / Disconnect All via official Kerio client; passwordless route helper |
-| **Linux** | Portable CLI (`ip route`) | **Early preview** | Works against real `ip`; needs more testing with live Kerio (`kerio-kvc`) |
-| **Windows** | Portable CLI package | **Early preview** | Shared CLI + dry-run today; WinAPI route engine still stubbed |
+| **macOS** | Native SwiftUI app + bundled `keriosplit-vpn` | **Stable** | Direct native `utun` Kerio VPN + split routes + macOS Keychain + optional sing-box outbound |
+| **Linux** | `keriosplit-vpn` (`/dev/net/tun`) + CLI (`ip route`) | **Preview** | Direct standalone VPN (`kerio0`) with `--routes` split routing; no `kerio-kvc` needed |
+| **Windows** | `keriosplit-vpn` (`wintun.dll`) + CLI | **Preview** | Direct Wintun VPN engine in `vpn-core/`; Python CLI route adapter stub |
 
 Same config shape on every OS: [`config/config.example.json`](config/config.example.json).
 
-macOS also offers **Outbound** (built-in sing-box or external V2Box/Clash), Kerio **pin/ignore**, and **route guard** so a second VPN does not steal corporate CIDRs.
-
-> **We need your help on Linux & Windows.** Those builds are not battle-tested enough yet. If you try a release archive, please [open a feedback issue](https://github.com/PeakPy/kerio-split/issues/new?template=port_feedback.md) — OS version, what you ran, and what worked or broke.
+macOS also offers **Outbound** (built-in sing-box or external V2Box/Clash), Kerio **pin/ignore**, **server-pushed route import**, and **route guard** so a second VPN does not steal corporate CIDRs.
 
 ---
 
@@ -50,21 +48,22 @@ Get the latest build from **[Releases](https://github.com/PeakPy/kerio-split/rel
 
 ## macOS
 
-Native app for macOS 13+ (arm64).
+Native app for macOS 13+ (arm64) — **no official Kerio Control VPN Client required**.
 
 1. Install the `.pkg` (unsigned builds: right-click → **Open**)
 2. Launch **Kerio Split** → **Install route helper** (one admin password)
-3. **Connect All** — starts Kerio, waits for the tunnel, applies split
-4. Manage routes under VPN Routes / Bypass / Settings
+3. Open **Settings → Built-in Kerio Control VPN**, enter Server, Username, Password (saved in macOS Keychain), click **Check certificate** → **Trust & pin SHA-256**, and **Save profile**
+4. Click **Connect All** — opens the direct AES-128-GCM `utun` tunnel and applies only your VPN routes
 
 Runtime config:
+- `~/Library/Application Support/KerioSplit/Config/config.json`
+- `~/Library/Application Support/KerioSplit/Config/kerio-profiles.json` (passwords stay in Keychain)
 
-`~/Library/Application Support/KerioSplit/Config/config.json`
-
-Build from source:
+Build from source (requires Rust toolchain + Xcode Command Line Tools):
 
 ```bash
-make release-macos
+make build           # compiles vpn-core + dist/KerioSplit.app
+make release-macos   # builds pkg + uninstall + DMG
 open dist/KerioSplit.pkg
 ```
 
@@ -72,86 +71,70 @@ Details: [platforms/macos](platforms/macos)
 
 ---
 
-## Linux
+## Standalone `keriosplit-vpn` CLI (macOS / Linux / Windows)
 
-CLI that applies/restores split routes with `iproute2` after Kerio (or another tunnel) is up.
-
-**Preview status:** CI runs unit dry-run + a Docker `ip route` smoke test. Real Kerio on bare metal/VM still needs community validation.
+Build the cross-platform Rust VPN engine directly:
 
 ```bash
-# from a release archive
-tar -xzf keriosplit-*-linux.tar.gz && cd keriosplit-*-linux
-./bin/keriosplit ping
-sudo ./bin/keriosplit apply -v
-sudo ./bin/keriosplit restore
-./bin/keriosplit status
+make build-vpn-core
+make test-vpn-core
+
+# 1. Inspect & verify server TLS certificate fingerprint
+./vpn-core/target/release/keriosplit-vpn probe-cert --server vpn.company.com --port 4090
+
+# 2. Connect directly with pinned SHA-256 and native split routes (no official Kerio client!)
+KERIO_VPN_PASSWORD='...' sudo -E ./vpn-core/target/release/keriosplit-vpn connect \
+  --server vpn.company.com \
+  --username alice \
+  --cert-sha256 "AA:BB:CC:..." \
+  --routes 192.168.70.0/24,10.10.0.0/16
 ```
 
-From this repo:
-
-```bash
-make release-linux
-make test-linux-docker   # fake tunnel smoke, no Kerio binary
-```
-
-Requirements: Python 3.9+, `ip` (iproute2), root for apply/restore.  
-Docs: [platforms/linux/README.md](platforms/linux/README.md) · testing notes: [docs/ports.md](docs/ports.md)
+- **macOS:** creates a native `utunX` interface and installs only the specified `--routes`.
+- **Linux:** creates a native `kerio0` interface via `/dev/net/tun` and applies routes via `ip route`.
+- **Windows:** place `wintun.dll` beside `keriosplit-vpn.exe` and run elevated; creates a native Wintun adapter (`KerioSplit`) and applies split routes via `route add`.
 
 ---
 
-## Windows
+## Linux & Windows Split CLI
 
-CLI package aimed at the same workflow as Linux. The **route engine is still a stub**; shared config parsing and `--platform dry-run` work today.
-
-**Preview status:** not enough real Windows + Kerio testing yet — please report anything you try.
-
-```bat
-REM from a release zip
-set PYTHONPATH=%CD%\lib
-python -m keriosplit ping --platform dry-run
-```
-
-From this repo:
-
-```bash
-make release-windows
-```
-
-Docs: [platforms/windows/README.md](platforms/windows/README.md)
-
----
-
-## Shared core
-
-All platforms share one Python core for config + engine contract + dry-run:
-
-```text
-core/keriosplit/          config, CLI, dry-run engine
-platforms/macos/          SwiftUI app + helper packaging
-platforms/linux/          iproute2 adapter + Docker smoke
-platforms/windows/        Windows adapter (stub → WinAPI)
-config/                   example config.json
-```
+The Python split-route CLI also continues to work alongside `keriosplit-vpn` (or any existing tunnel):
 
 ```bash
 make test-core
-PYTHONPATH=core:platforms/linux:platforms/windows \
-  python3 -m keriosplit status --platform dry-run
+make test-linux-docker
 ```
 
-Architecture: [docs/architecture.md](docs/architecture.md)
+Docs: [platforms/linux/README.md](platforms/linux/README.md) · [platforms/windows/README.md](platforms/windows/README.md) · [docs/ports.md](docs/ports.md)
+
+---
+
+## Architecture & Repo Layout
+
+```text
+vpn-core/                 Rust Kerio Control VPN client (TLS/UDP 4090, AES-128-GCM, utun/tun/wintun)
+core/keriosplit/          Shared Python config, CLI, dry-run engine
+platforms/macos/          SwiftUI app + Keychain + helper packaging
+platforms/linux/          iproute2 adapter + Docker smoke
+platforms/windows/        Windows CLI adapter
+config/                   Example config.json
+docs/protocol-spec.md     Clean-room Kerio Control VPN v1–v4 wire specification
+```
+
+Architecture: [docs/architecture.md](docs/architecture.md) · Protocol details: [docs/protocol-spec.md](docs/protocol-spec.md)
 
 ---
 
 ## How it works
 
 ```text
-Official Kerio client (or IPsec / OpenVPN)
-        ↓  tunnel is up
-Kerio Split engine
-        ↓  remove full-tunnel hijack (optional)
-        ↓  add VPN + bypass CIDRs from config
-Done — only your networks go through the VPN
+Kerio Split (SwiftUI + macOS Keychain / CLI)
+        ↓  TLS 4090 (pinned SHA-256) + UDP 4090 (AES-128-GCM)
+Built-in keriosplit-vpn engine
+        ↓  native utun / kerio0 / Wintun (no 0/1 hijack)
+Split route engine
+        ↓  install ONLY your VPN + bypass CIDRs
+Done — corporate networks use Kerio, everything else stays local (or uses Outbound)
 ```
 
 ---

@@ -1,0 +1,26 @@
+[package]
+name = "keriosplit-vpn"
+version = "1.4.0"
+edition = "2021"
+description = "Clean-room cross-platform Kerio Control VPN protocol client for Kerio Split"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

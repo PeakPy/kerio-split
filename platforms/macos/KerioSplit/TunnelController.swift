@@ -10,15 +10,15 @@ import UserNotifications
 final class TunnelController: ObservableObject {
     @Published var isActive = false
     @Published var isBusy = false
-    @Published var statusText = "Tap Connect All — starts official Kerio client, then split"
+    @Published var statusText = "Tap Connect All — connects directly to Kerio Control, then applies split"
     @Published var log = ""
     @Published var config = AppConfig.default
     @Published var jsonText = ""
     @Published var jsonError: String?
     /// Optimistic from the files on disk so launch does not flash "Setup needed" and the
-    /// auto-resume / auto-apply checks below see the real state; the async probe corrects it.
+    /// auto-apply checks below see the real state; the async probe corrects it.
     @Published var helperReady = HelperService.filesPresent
-    /// Real traffic check on the Kerio tunnel (scutil Connected alone can be stale).
+    /// Real traffic check on the Kerio tunnel.
     @Published var tunnelHealth: TunnelHealth = .unknown
     @Published var helperDetail = "Install the route helper once so Connect All does not ask for a password."
     @Published var processSteps: [FlowStep] = TunnelController.connectTimeline(helperReady: HelperService.filesPresent)
@@ -31,19 +31,20 @@ final class TunnelController: ObservableObject {
     @Published var kerioTunnelSeen = false
     @Published var tunnelInterfaces: [String] = []
     @Published var fullTunnelHijackSeen = false
-    @Published var kerioClientInstalled = KerioLauncher.isInstalled
     @Published var isWaitingForKerio = false
     @Published var isTearingDown = false
-    @Published var canClickKerio = KerioLauncher.isAccessibilityTrusted
-    @Published var kerioSaved = KerioSavedConnection.empty
     @Published var standardVPN = StandardVPNStatus.empty
-    /// Connect All paused until Accessibility is granted; then it resumes automatically.
-    @Published var waitingForAccessibility = false
+    @Published var kerioProfileStore = BuiltInKerioManager.loadStore()
+    @Published var builtInState = BuiltInKerioState.idle
+    @Published var builtInBinaryPath: String? = BuiltInKerioManager.locateBinary()
+    @Published var probedCert: ProbedCertInfo?
+    @Published var certProbeError: String?
+    @Published var isProbingCert = false
     @Published var networkSnapshot = NetworkSnapshot()
     @Published var scenario = ScenarioPresentation(
         scenario: .idleReady,
         title: "Ready",
-        detail: "Install the helper, then Connect All.",
+        detail: "Install the helper, configure your Kerio server, then Connect All.",
         tone: .neutral,
         actions: []
     )
@@ -66,7 +67,6 @@ final class TunnelController: ObservableObject {
     @Published var kerioSessionConnected = false
     @Published var kerioSessionLabel = ""
 
-    private static let resumeConnectKey = "kerioSplit.resumeConnectAfterRelaunch"
     private lazy var outboundManager: OutboundManager = {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("KerioSplit", isDirectory: true)
@@ -76,6 +76,15 @@ final class TunnelController: ObservableObject {
     private var lastConflictDetail = ""
     private var guardInFlight = false
 
+    var builtInEngineReady: Bool { builtInBinaryPath != nil }
+
+    var activeKerioProfile: KerioProfile? { kerioProfileStore.activeProfile }
+
+    var builtInProfileReady: Bool {
+        guard let p = activeKerioProfile else { return false }
+        return p.isConfigured && p.hasPinnedCert && KeychainHelper.hasPassword(account: p.id)
+    }
+
     static func connectTimeline(helperReady: Bool) -> [FlowStep] {
         [
             FlowStep(
@@ -84,8 +93,8 @@ final class TunnelController: ObservableObject {
                 detail: helperReady ? "Passwordless helper is ready." : "Install once — one Mac password.",
                 state: helperReady ? .done : .pending
             ),
-            FlowStep(id: "kerio", title: "Kerio session", detail: "Starts the official client, then split.", state: .pending),
-            FlowStep(id: "tunnel", title: "Tunnel", detail: "Wait for the VPN tunnel.", state: .pending),
+            FlowStep(id: "kerio", title: "Kerio VPN", detail: "Direct TLS/UDP 4090 handshake (AES-128-GCM).", state: .pending),
+            FlowStep(id: "tunnel", title: "Tunnel", detail: "Bring up native utun interface + IPv4.", state: .pending),
             FlowStep(id: "split", title: "Split routes", detail: "Only configured IPs use the VPN.", state: .pending)
         ]
     }
@@ -93,8 +102,8 @@ final class TunnelController: ObservableObject {
     static func disconnectTimeline() -> [FlowStep] {
         [
             FlowStep(id: "split", title: "Restore split", detail: "Put LAN routes back.", state: .pending),
-            FlowStep(id: "kerio", title: "Stop Kerio", detail: "Click Disconnect in the official client.", state: .pending),
-            FlowStep(id: "tunnel", title: "Tunnel down", detail: "Confirm the VPN session has dropped.", state: .pending)
+            FlowStep(id: "kerio", title: "Stop Kerio VPN", detail: "Close the built-in VPN tunnel.", state: .pending),
+            FlowStep(id: "tunnel", title: "Tunnel down", detail: "Confirm the VPN interface has closed.", state: .pending)
         ]
     }
 
@@ -111,21 +120,15 @@ final class TunnelController: ObservableObject {
         (isActive || kerioTunnelSeen || kerioSessionConnected || outboundConnected || sessionPhase == .connected)
             && !isBusy
             && sessionPhase != .connecting
-            && sessionPhase != .waitingForPermission
     }
 
-    /// Seconds to wait for Kerio tunnel during Connect All.
+    /// Seconds to wait for the VPN tunnel during Connect All.
     private let kerioConnectWaitSeconds: TimeInterval = 35
-    /// Connect clicks before we stop and tell the user the problem is Kerio itself.
-    private let kerioMaxClickAttempts = 3
-    private let kerioClickRetryInterval: TimeInterval = 4
-    /// After the last click, how long we still wait for the tunnel before giving up.
-    private let kerioFinalGraceSeconds: TimeInterval = 7
 
     var configPathDisplay: String { configURL.path }
 
     var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.8"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
     }
 
     var menuBarSubtitle: String {
@@ -136,12 +139,10 @@ final class TunnelController: ObservableObject {
         } else if tunnelHealth == .networkDown {
             parts.append("No internet")
         } else if kerioTunnelSeen {
-            parts.append("VPN up")
+            let label = kerioSessionLabel.isEmpty ? "VPN up" : kerioSessionLabel
+            parts.append(label)
         } else {
             parts.append("No VPN tunnel")
-        }
-        if kerioSaved.persistent {
-            parts.append("persistent")
         }
         return parts.joined(separator: " · ")
     }
@@ -242,6 +243,7 @@ final class TunnelController: ObservableObject {
         FlightRecorder.bootstrap(version: appVersion)
         ensureWritableSupport()
         loadConfig()
+        kerioProfileStore = BuiltInKerioManager.loadStore()
         detectApplied()
         requestNotificationsIfNeeded()
         startMonitoring()
@@ -250,35 +252,29 @@ final class TunnelController: ObservableObject {
         // Everything that might talk to the system goes after the first frame.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.syncScriptsToSupport()
+            self.builtInBinaryPath = BuiltInKerioManager.locateBinary()
+            self.builtInState = BuiltInKerioManager.readLiveState()
             FlightRecorder.log("boot", "post_frame", [
                 "helperReady": self.helperReady ? "1" : "0",
                 "isActive": self.isActive ? "1" : "0",
-                "ax": KerioLauncher.isAccessibilityTrusted ? "1" : "0"
+                "builtInBin": self.builtInBinaryPath ?? "(missing)"
             ])
             FlightRecorder.log("boot", "env_dump", [
-                "dump": KerioLauncher.environmentDump().replacingOccurrences(of: "\n", with: " || ")
+                "dump": BuiltInKerioManager.environmentDump().replacingOccurrences(of: "\n", with: " || ")
             ])
             self.syncLaunchAtLoginFromSystem()
-            self.syncScriptsToSupport()
             self.refreshHelperStatus()
             self.probeNetwork()
             self.refreshVPNHelpers()
-            self.refreshClickPermission()
             self.syncTimelineFromReality()
             self.reloadOutboundStore()
             self.refreshScenario()
-            let resumeConnect = UserDefaults.standard.bool(forKey: Self.resumeConnectKey)
-            if resumeConnect {
-                UserDefaults.standard.set(false, forKey: Self.resumeConnectKey)
-            }
-            if resumeConnect, self.helperReady, !self.isActive {
-                FlightRecorder.log("boot", "auto_resume_connect", [:])
-                self.connectAll()
-            } else if self.config.options.autoApplyOnLaunch, self.helperReady, !self.isActive {
+            if self.config.options.autoApplyOnLaunch, self.helperReady, !self.isActive {
                 FlightRecorder.log("boot", "auto_apply_on_launch", ["kerioSeen": self.kerioTunnelSeen ? "1" : "0"])
                 if self.kerioTunnelSeen {
                     self.apply()
-                } else {
+                } else if self.config.options.connectBackend != .builtInKerio || self.builtInProfileReady {
                     self.connectAll()
                 }
             }
@@ -292,20 +288,8 @@ final class TunnelController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.handleAppBecameActive()
+                self?.probeNetwork()
             }
-        }
-    }
-
-    private func handleAppBecameActive() {
-        let trusted = KerioLauncher.isAccessibilityTrusted
-        canClickKerio = trusted
-        guard waitingForAccessibility || sessionPhase == .waitingForPermission else { return }
-        if trusted {
-            pinStatus("Accessibility on — continuing Connect All…")
-            updateStep("kerio", .running, "Permission granted — starting Kerio session…")
-        } else {
-            refreshClickPermission()
         }
     }
 
@@ -564,54 +548,172 @@ final class TunnelController: ObservableObject {
 
     func refreshVPNHelpers() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let saved = KerioClientConfig.snapshot()
             let standard = StandardVPN.probe()
-            let click = KerioLauncher.isAccessibilityTrusted
+            let bin = BuiltInKerioManager.locateBinary()
+            let live = BuiltInKerioManager.readLiveState()
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.kerioSaved = saved
                 self.standardVPN = standard
-                self.kerioClientInstalled = KerioLauncher.isInstalled
-                self.canClickKerio = click
+                self.builtInBinaryPath = bin
+                self.builtInState = live
             }
         }
     }
 
-    func refreshClickPermission() {
-        canClickKerio = KerioLauncher.isAccessibilityTrusted
+    // MARK: - Built-in Kerio profiles & certificate pinning
+
+    var hasLegacyKerioConfig: Bool { BuiltInKerioManager.hasLegacyKerioUserCfg }
+
+    func reloadKerioProfiles() {
+        kerioProfileStore = BuiltInKerioManager.loadStore()
+        builtInBinaryPath = BuiltInKerioManager.locateBinary()
+        builtInState = BuiltInKerioManager.readLiveState()
+        refreshScenario()
     }
 
-    func grantClickKerio() {
-        _ = KerioLauncher.ensureControlPermissions()
-        canClickKerio = KerioLauncher.isAccessibilityTrusted
-        pinStatus(
-            canClickKerio
-                ? "Accessibility is on for this Kerio Split copy"
-                : "Enable Kerio Split in Accessibility, then tap Relaunch. Path: \(KerioLauncher.runningAppPath)",
-            seconds: 12
+    @discardableResult
+    func importProfilesFromLegacyKerioClient() -> Int {
+        var updated = kerioProfileStore
+        let count = BuiltInKerioManager.importLegacyProfiles(into: &updated)
+        kerioProfileStore = updated
+        if count > 0 {
+            try? BuiltInKerioManager.saveStore(kerioProfileStore)
+            recordEvent("Imported \(count) Kerio server profile(s) from ~/.kerio/vpnclient/user.cfg")
+            pinStatus("Imported \(count) profile(s) — enter password once to save in Keychain", seconds: 8)
+        } else {
+            pinStatus("All profiles from ~/.kerio/vpnclient/user.cfg are already present", seconds: 5)
+        }
+        refreshScenario()
+        return count
+    }
+
+    @discardableResult
+    func addKerioProfile(name: String = "", server: String = "", port: Int = 4090, username: String = "") -> KerioProfile {
+        let profile = KerioProfile(
+            name: name.isEmpty ? (server.isEmpty ? "Corporate Kerio" : server) : name,
+            server: server,
+            port: (1...65535).contains(port) ? port : 4090,
+            username: username
         )
+        kerioProfileStore.profiles.append(profile)
+        kerioProfileStore.activeProfileId = profile.id
+        try? BuiltInKerioManager.saveStore(kerioProfileStore)
+        refreshScenario()
+        return profile
     }
 
-    func relaunchApp() {
-        KerioLauncher.relaunchApp()
+    func selectKerioProfile(_ id: String) {
+        guard kerioProfileStore.profiles.contains(where: { $0.id == id }) else { return }
+        kerioProfileStore.activeProfileId = id
+        try? BuiltInKerioManager.saveStore(kerioProfileStore)
+        probedCert = nil
+        certProbeError = nil
+        refreshScenario()
     }
 
-    func setKerioPersistent(_ enabled: Bool) {
-        guard !isBusy else { return }
-        setBusy(true)
+    func saveKerioProfile(_ profile: KerioProfile, password: String? = nil) {
+        var clean = profile
+        clean.name = clean.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.server = clean.server.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.username = clean.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        clean.certFingerprint = clean.certFingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !(1...65535).contains(clean.port) { clean.port = 4090 }
+        if !(576...1500).contains(clean.mtu) { clean.mtu = 1400 }
+
+        if let idx = kerioProfileStore.profiles.firstIndex(where: { $0.id == clean.id }) {
+            kerioProfileStore.profiles[idx] = clean
+        } else {
+            kerioProfileStore.profiles.append(clean)
+        }
+        if kerioProfileStore.activeProfileId == nil {
+            kerioProfileStore.activeProfileId = clean.id
+        }
+        try? BuiltInKerioManager.saveStore(kerioProfileStore)
+
+        if let pw = password, !pw.isEmpty {
+            _ = KeychainHelper.savePassword(pw, account: clean.id)
+        }
+        recordEvent("Saved Kerio profile “\(clean.displayTitle)” (\(clean.endpointDisplay))")
+        pinStatus("Saved Kerio profile — \(clean.displayTitle)", seconds: 5)
+        refreshScenario()
+    }
+
+    func deleteKerioProfile(_ id: String) {
+        KeychainHelper.deletePassword(account: id)
+        kerioProfileStore.profiles.removeAll { $0.id == id }
+        if kerioProfileStore.activeProfileId == id {
+            kerioProfileStore.activeProfileId = kerioProfileStore.profiles.first?.id
+        }
+        try? BuiltInKerioManager.saveStore(kerioProfileStore)
+        probedCert = nil
+        certProbeError = nil
+        refreshScenario()
+    }
+
+    func passwordForKerioProfile(_ id: String) -> String {
+        KeychainHelper.loadPassword(account: id) ?? ""
+    }
+
+    func probeKerioCertificate(server: String, port: Int) {
+        let host = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else {
+            certProbeError = "Enter a Kerio server hostname or IP first."
+            return
+        }
+        syncScriptsToSupport()
+        builtInBinaryPath = BuiltInKerioManager.locateBinary()
+        isProbingCert = true
+        certProbeError = nil
+        probedCert = nil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = KerioClientConfig.setPersistent(enabled)
-            let saved = KerioClientConfig.snapshot()
+            let result = BuiltInKerioManager.probeCertificate(server: host, port: port)
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.kerioSaved = saved
-                self.setBusy(false)
-                self.appendLog(result.message)
-                self.pinStatus(result.message, seconds: 12)
-                if result.ok {
-                    _ = KerioLauncher.openClient()
+                self.isProbingCert = false
+                if let cert = result.cert {
+                    self.probedCert = cert
+                    self.certProbeError = nil
+                    self.recordEvent("Probed TLS cert for \(host):\(port) — SHA-256 \(cert.sha256.prefix(23))…")
+                } else {
+                    self.probedCert = nil
+                    self.certProbeError = result.error ?? "Certificate probe failed."
                 }
             }
+        }
+    }
+
+    func trustProbedCertificate(for profileId: String) {
+        guard let cert = probedCert,
+              var profile = kerioProfileStore.profiles.first(where: { $0.id == profileId }) else {
+            return
+        }
+        profile.certFingerprint = cert.sha256
+        profile.certSubject = cert.subject
+        profile.certIssuer = cert.issuer
+        saveKerioProfile(profile)
+        pinStatus("Trusted & pinned SHA-256 certificate for \(profile.displayTitle)", seconds: 6)
+    }
+
+    func importServerAdvertisedRoutes() {
+        let advertised = builtInState.serverRoutes
+        guard !advertised.isEmpty else {
+            pinStatus("Server did not advertise any routes yet", seconds: 5)
+            return
+        }
+        var added = 0
+        for cidr in advertised {
+            if AppConfig.isValidHostOrCIDR(cidr),
+               !config.vpnRoutes.contains(where: { $0.caseInsensitiveCompare(cidr) == .orderedSame }) {
+                config.vpnRoutes.append(cidr)
+                added += 1
+            }
+        }
+        if added > 0 {
+            saveConfig()
+            recordEvent("Imported \(added) route(s) advertised by Kerio server")
+            pinStatus("Added \(added) server route(s) — tap Apply Split if already connected", seconds: 6)
+        } else {
+            pinStatus("All server-advertised routes are already in your VPN Routes list", seconds: 5)
         }
     }
 
@@ -620,7 +722,7 @@ final class TunnelController: ObservableObject {
         panel.allowedContentTypes = [UTType(filenameExtension: "ovpn") ?? .data]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.message = "Kerio Control 9.5+ user portal serves this file (port 4081). This is OpenVPN, not Kerio protocol."
+        panel.message = "Kerio Control 9.5+ user portal serves this file (port 4081)."
         guard panel.runModal() == .OK, let url = panel.url else { return }
         config.options.openvpnConfigPath = url.path
         config.options.connectBackend = .openvpnProfile
@@ -632,9 +734,10 @@ final class TunnelController: ObservableObject {
         guard config.options.connectBackend != backend else { return }
         config.options.connectBackend = backend
         saveConfig(quiet: true)
+        refreshScenario()
     }
 
-    /// Open Kerio / start a real standard VPN, wait for tunnel, then apply split routes.
+    /// Bring up Kerio VPN (direct built-in engine, system VPN, or OpenVPN), wait for tunnel, then apply split routes.
     func connectAll() {
         if isActive {
             pinStatus("Split already ON", seconds: 4)
@@ -646,8 +749,6 @@ final class TunnelController: ObservableObject {
             updateStep("allow", .failed, "Connect All is locked until the route helper is installed.")
             return
         }
-        // No default route and no Kerio session: the Kerio client can only fail ("Unable to resolve
-        // server name"), so say so instead of clicking Connect for a minute and hanging in "connecting".
         if networkSnapshot.routesKnown, networkSnapshot.defaultInterface.isEmpty,
            !kerioSessionConnected, !kerioTunnelSeen {
             FlightRecorder.log("connect", "no_network", [:])
@@ -656,47 +757,79 @@ final class TunnelController: ObservableObject {
             return
         }
         connectWhenOnline = false
-        // Manual / intentional connect clears the post-disconnect suppress window.
         suppressAutoApplyUntil = nil
+
+        saveConfig(quiet: true)
+        syncScriptsToSupport()
+        builtInBinaryPath = BuiltInKerioManager.locateBinary()
+
+        let backend = config.options.connectBackend
+        let finishingOnly = kerioSessionConnected || kerioTunnelSeen
+
+        // Validate built-in profile, password, and pinned certificate BEFORE starting.
+        var activeProfileForRun: KerioProfile?
+        var passwordForRun = ""
+        if backend == .builtInKerio && !finishingOnly {
+            guard builtInEngineReady else {
+                pinStatus("Built-in keriosplit-vpn engine binary not found — rebuild or reinstall app", seconds: 10)
+                return
+            }
+            guard let profile = activeKerioProfile, profile.isConfigured else {
+                pinStatus("Configure your Kerio server and username in Settings first", seconds: 10)
+                NotificationCenter.default.post(name: .kerioSplitNavigate, object: AppSection.settings)
+                return
+            }
+            let pw = passwordForKerioProfile(profile.id)
+            guard !pw.isEmpty else {
+                pinStatus("Enter your Kerio password in Settings first (saved securely in Keychain)", seconds: 10)
+                NotificationCenter.default.post(name: .kerioSplitNavigate, object: AppSection.settings)
+                return
+            }
+            guard profile.hasPinnedCert else {
+                pinStatus("Verify & pin the server TLS certificate in Settings before connecting", seconds: 12)
+                probeKerioCertificate(server: profile.server, port: profile.port)
+                NotificationCenter.default.post(name: .kerioSplitNavigate, object: AppSection.settings)
+                return
+            }
+            activeProfileForRun = profile
+            passwordForRun = pw
+        }
 
         connectAllTask?.cancel()
         isWaitingForKerio = true
-        waitingForAccessibility = false
         sessionPhase = .connecting
-        setBusy(true, watchdogSeconds: kerioConnectWaitSeconds + 60)
-        saveConfig(quiet: true)
-        syncScriptsToSupport()
+        setBusy(true, watchdogSeconds: kerioConnectWaitSeconds + 45)
 
-        let backend = config.options.connectBackend
         let systemVPNName = config.options.systemVPNName
         let openvpnPath = config.options.openvpnConfigPath
-        let persistentHint = kerioSaved.persistent
-        let kerioServer = kerioSaved.server
         let pinIf = config.options.kerioInterface
         let pinGw = config.options.kerioGateway
         let ignoreIfaces = config.options.ignoreInterfaces
         let vpnRoutes = config.vpnRoutes
 
-        let finishingOnly = kerioSessionConnected || kerioTunnelSeen
         pinStatus(finishingOnly
             ? "Apply Split — waiting for tunnel address, then applying…"
-            : "Connect All — starting official Kerio client, then split…")
+            : Self.bringUpStatus(backend))
         loadConnectTimeline()
         updateStep("allow", .done, "Passwordless helper ready.")
         updateStep("kerio", .running, finishingOnly
-            ? "Kerio session already up — finishing split…"
-            : "Checking whether a tunnel is already up…")
+            ? "VPN tunnel already up — finishing split…"
+            : Self.bringUpDetail(backend))
         updateStep("tunnel", .pending, "Waiting for tunnel interface + IPv4.")
         updateStep("split", .pending, "Split applies after the tunnel address is ready.")
 
         FlightRecorder.log("connect", "start", [
             "finishingOnly": finishingOnly ? "1" : "0",
             "helperReady": helperReady ? "1" : "0",
-            "canClick": canClickKerio ? "1" : "0",
             "backend": "\(backend)",
-            "preferredServer": kerioServer.isEmpty ? "(none)" : kerioServer
+            "server": activeProfileForRun?.endpointDisplay ?? "(none)"
         ])
-        FlightRecorder.log("connect", "env_dump", ["dump": KerioLauncher.environmentDump().replacingOccurrences(of: "\n", with: " || ")])
+        FlightRecorder.log("connect", "env_dump", [
+            "dump": BuiltInKerioManager.environmentDump().replacingOccurrences(of: "\n", with: " || ")
+        ])
+
+        let profileSnap = activeProfileForRun
+        let pwSnap = passwordForRun
 
         var work: DispatchWorkItem!
         work = DispatchWorkItem { [weak self] in
@@ -712,97 +845,93 @@ final class TunnelController: ObservableObject {
                 self.probeNetwork()
             }
 
-            var lastClickRetry = Date.distantPast
-            var clickAttempts = 0
-
             if !snap.hasKerioTunnel {
-                DispatchQueue.main.async {
-                    self.updateStep("kerio", .running, Self.bringUpDetail(backend, persistent: persistentHint))
-                    self.pinStatus(Self.bringUpStatus(backend, persistent: persistentHint))
-                }
-
-                var launch = Self.bringUpVPN(
+                let launch = Self.bringUpVPN(
                     backend: backend,
+                    profile: profileSnap,
+                    password: pwSnap,
                     systemVPNName: systemVPNName,
-                    openvpnPath: openvpnPath,
-                    kerioServer: kerioServer
+                    openvpnPath: openvpnPath
                 )
-                clickAttempts += 1
-                lastClickRetry = Date()
                 FlightRecorder.log("connect", "bring_up", [
                     "ok": launch.ok ? "1" : "0",
-                    "needsAX": launch.needsAccessibility ? "1" : "0",
                     "msg": launch.message
                 ])
 
-                if launch.needsAccessibility {
-                    launch = self.waitForAccessibilityAndRetryBringUp(
-                        work: work,
-                        backend: backend,
-                        systemVPNName: systemVPNName,
-                        openvpnPath: openvpnPath,
-                        kerioServer: kerioServer,
-                        firstMessage: launch.message
-                    )
-                    if work.isCancelled { return }
-                    if launch.needsAccessibility {
-                        DispatchQueue.main.async {
-                            self.finishConnectBlockedOnAccessibility(message: launch.message)
-                        }
-                        return
+                if !launch.ok {
+                    DispatchQueue.main.async {
+                        self.isWaitingForKerio = false
+                        self.setBusy(false)
+                        self.sessionPhase = .idle
+                        self.appendLog(launch.message)
+                        self.updateStep("kerio", .failed, launch.message)
+                        self.updateStep("tunnel", .skipped, "Tunnel did not start.")
+                        self.updateStep("split", .skipped, "Split waits for a live tunnel.")
+                        self.pinStatus(launch.message, seconds: 16)
+                        self.recordEvent("Connect failed — \(launch.message)")
+                        self.notify(title: "Kerio VPN failed", body: launch.message)
+                        self.probeNetwork()
                     }
-                    clickAttempts += 1
-                    lastClickRetry = Date()
+                    return
                 }
 
                 DispatchQueue.main.async {
-                    self.waitingForAccessibility = false
-                    if self.sessionPhase == .waitingForPermission {
-                        self.sessionPhase = .connecting
-                    }
                     self.appendLog(launch.message)
-                    if launch.ok {
-                        self.updateStep("kerio", .done, launch.message)
-                        self.updateStep("tunnel", .running, "Waiting for VPN tunnel…")
-                        self.pinStatus(launch.message)
-                        self.notify(
-                            title: backend == .kerioClient ? "Official Kerio client" : "Connect VPN",
-                            body: launch.message
-                        )
-                    } else {
-                        self.updateStep("kerio", .failed, launch.message)
-                        self.updateStep("tunnel", .running, "Will keep retrying Connect click while waiting…")
-                        self.pinStatus("Could not click Connect yet — retrying. Or Connect from Kerio menu bar.", seconds: 10)
-                    }
+                    self.updateStep("kerio", .running, launch.message)
+                    self.updateStep("tunnel", .running, "Negotiating TLS + UDP 4090 tunnel…")
+                    self.pinStatus(launch.message)
                 }
             } else {
                 DispatchQueue.main.async {
-                    self.updateStep("kerio", .done, "VPN session already up.")
+                    self.updateStep("kerio", .done, "VPN tunnel already up.")
                     self.updateStep("tunnel", .running, snap.readyForSplitApply
                         ? "Tunnel address ready."
                         : "Session up — waiting for tunnel IPv4…")
                 }
             }
 
-            // Wait until Kerio has a real utun + IPv4 (session Connected alone is not enough for apply).
-            // While waiting, re-click Connect every ~8s if still disconnected (diag + reliability).
             let deadline = Date().addingTimeInterval(self.kerioConnectWaitSeconds)
-            let maxClicks = self.kerioMaxClickAttempts
-            let retryInterval = self.kerioClickRetryInterval
-            let finalGrace = self.kerioFinalGraceSeconds
-            var gaveUpAfterClicks = false
             var lastUIUpdate = Date.distantPast
             var lastWaitLog = Date.distantPast
+            var engineError = ""
+            var totpHint = ""
+
             while Date() < deadline {
                 if work.isCancelled {
+                    if backend == .builtInKerio && !finishingOnly {
+                        _ = BuiltInKerioManager.stop()
+                    }
                     DispatchQueue.main.async {
                         self.isWaitingForKerio = false
-                        self.waitingForAccessibility = false
                         self.setBusy(false)
                         FlightRecorder.log("connect", "cancelled", [:])
                     }
                     return
                 }
+
+                if backend == .builtInKerio {
+                    let st = BuiltInKerioManager.readLiveState()
+                    DispatchQueue.main.async {
+                        self.builtInState = st
+                    }
+                    if st.isError {
+                        engineError = st.error.isEmpty ? "Built-in Kerio engine reported an error." : st.error
+                        break
+                    }
+                    if !st.totpUrl.isEmpty {
+                        totpHint = st.totpUrl
+                    }
+                    // If the spawned process exited early without writing an error state, read log tail.
+                    if !finishingOnly, !BuiltInKerioManager.isEngineAlive(), !st.isConnected {
+                        let tail = BuiltInKerioManager.readLogTail(lines: 8)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        engineError = st.error.isEmpty
+                            ? (tail.isEmpty ? "Built-in Kerio engine exited before tunnel came up." : tail)
+                            : st.error
+                        break
+                    }
+                }
+
                 snap = Self.scanNetworkFull(
                     pinnedInterface: pinIf,
                     pinnedGateway: pinGw,
@@ -811,62 +940,24 @@ final class TunnelController: ObservableObject {
                 )
                 if snap.readyForSplitApply { break }
 
-                // Kerio never came up after every allowed click: stop spinning, blame Kerio.
-                if !snap.hasKerioTunnel,
-                   clickAttempts >= maxClicks,
-                   Date().timeIntervalSince(lastClickRetry) >= finalGrace {
-                    gaveUpAfterClicks = true
-                    break
-                }
-
-                if !snap.hasKerioTunnel,
-                   backend == .kerioClient,
-                   clickAttempts < maxClicks,
-                   Date().timeIntervalSince(lastClickRetry) >= retryInterval {
-                    lastClickRetry = Date()
-                    clickAttempts += 1
-                    let retry = KerioLauncher.startOfficialSession(preferredServer: kerioServer)
-                    FlightRecorder.log("connect", "click_retry", [
-                        "attempt": "\(clickAttempts)",
-                        "ok": retry.ok ? "1" : "0",
-                        "needsAX": retry.needsAccessibility ? "1" : "0",
-                        "msg": retry.message
-                    ])
-                    DispatchQueue.main.async {
-                        self.appendLog("Connect click retry #\(clickAttempts): \(retry.message)")
-                        if retry.needsAccessibility {
-                            self.canClickKerio = false
-                        } else if retry.ok {
-                            self.updateStep("kerio", .done, retry.message)
-                        }
-                    }
-                    if retry.needsAccessibility {
-                        DispatchQueue.main.async {
-                            self.finishConnectBlockedOnAccessibility(message: retry.message)
-                        }
-                        return
-                    }
-                }
-
                 let remaining = max(0, Int(deadline.timeIntervalSinceNow))
-                // Poll fast, repaint the UI at most once a second.
-                guard Date().timeIntervalSince(lastUIUpdate) >= 1 else {
+                guard Date().timeIntervalSince(lastUIUpdate) >= 0.8 else {
                     Thread.sleep(forTimeInterval: 0.2)
                     continue
                 }
                 lastUIUpdate = Date()
+                let totpCopy = totpHint
                 DispatchQueue.main.async {
-                    if snap.hasKerioTunnel {
-                        self.updateStep("kerio", .done, "VPN session reachable.")
-                        self.updateStep(
-                            "tunnel",
-                            .running,
-                            "Session up — waiting for tunnel IPv4 (\(remaining)s)"
-                        )
-                        self.pinStatus("Kerio Connected — waiting for tunnel address before split…")
+                    if !totpCopy.isEmpty {
+                        self.updateStep("kerio", .running, "2FA verification required — open link in Settings.")
+                        self.pinStatus("2FA verification needed — open verification link in Settings (\(remaining)s)")
+                    } else if snap.hasKerioTunnel {
+                        self.updateStep("kerio", .done, "Kerio session authenticated.")
+                        self.updateStep("tunnel", .running, "Waiting for tunnel IPv4 (\(remaining)s)…")
+                        self.pinStatus("Kerio connected — waiting for tunnel address…")
                     } else {
-                        self.updateStep("tunnel", .running, "Still waiting for VPN tunnel (\(remaining)s) · Connect clicks \(clickAttempts)/\(maxClicks)")
-                        self.pinStatus(Self.waitStatus(backend, remaining: remaining, persistent: persistentHint))
+                        self.updateStep("tunnel", .running, "Connecting to Kerio Control (\(remaining)s)…")
+                        self.pinStatus(Self.waitStatus(backend, remaining: remaining))
                     }
                 }
                 if Date().timeIntervalSince(lastWaitLog) >= 10 {
@@ -877,7 +968,6 @@ final class TunnelController: ObservableObject {
                         "session": snap.kerioSessionConnected ? "1" : "0",
                         "iface": snap.kerioInterface,
                         "addr": snap.kerioTunnelAddress,
-                        "clicks": "\(clickAttempts)",
                         "evidence": snap.tunnelEvidence.joined(separator: ";")
                     ])
                 }
@@ -887,42 +977,30 @@ final class TunnelController: ObservableObject {
             if work.isCancelled { return }
 
             guard snap.readyForSplitApply else {
-                let clicksUsed = clickAttempts
-                let gaveUp = gaveUpAfterClicks
+                let errCopy = engineError
+                let logTail = backend == .builtInKerio ? BuiltInKerioManager.readLogTail(lines: 15) : ""
                 DispatchQueue.main.async {
                     self.isWaitingForKerio = false
-                    self.waitingForAccessibility = false
                     self.setBusy(false)
                     self.sessionPhase = .idle
-                    if snap.hasKerioTunnel {
-                        self.updateStep("tunnel", .failed, "Session up but no tunnel IPv4 in time.")
-                        self.updateStep("split", .failed, "Tap Apply Split once the tunnel address appears.")
-                        let kerioSays = KerioLauncher.lastKerioError
-                        self.pinStatus(
-                            kerioSays.isEmpty
-                                ? "Kerio session up — tap Apply Split again when the tunnel is ready"
-                                : "Kerio says “\(kerioSays)” — check the internet or the VPN server, then tap Connect All again",
-                            seconds: 20
-                        )
-                    } else {
-                        let kerioSays = KerioLauncher.lastKerioError
-                        let reason = Self.timeoutStatus(backend, clicks: clicksUsed, gaveUp: gaveUp)
-                            + (kerioSays.isEmpty ? "" : " Kerio says: \(kerioSays).")
-                        self.updateStep("kerio", .failed, reason)
-                        self.updateStep("tunnel", .failed, "No tunnel after \(clicksUsed) Connect attempt(s).")
-                        self.updateStep("split", .skipped, "Split waits until a VPN tunnel is connected.")
-                        self.pinStatus(reason, seconds: 20)
-                        self.appendLog(reason)
-                        self.recordEvent("Connect stopped — Kerio did not come up (\(clicksUsed) attempt(s))")
-                        self.notify(title: "VPN not connected", body: reason)
-                    }
+                    let reason = errCopy.isEmpty ? Self.timeoutStatus(backend) : errCopy
+                    self.updateStep("kerio", .failed, reason)
+                    self.updateStep("tunnel", .failed, "Tunnel did not reach ready state.")
+                    self.updateStep("split", .skipped, "Split waits until a VPN tunnel is connected.")
+                    self.pinStatus(reason, seconds: 20)
+                    self.appendLog(logTail.isEmpty ? reason : "\(reason)\n\(logTail)")
+                    self.recordEvent("Connect stopped — \(reason)")
+                    self.notify(title: "VPN not connected", body: reason)
                     self.probeNetwork()
                 }
                 return
             }
 
             DispatchQueue.main.async {
-                self.updateStep("kerio", .done, "VPN tunnel reachable.")
+                let live = BuiltInKerioManager.readLiveState()
+                self.builtInState = live
+                let protoNote = live.protoVersion > 0 ? " (v\(live.protoVersion) · \(live.cipher))" : ""
+                self.updateStep("kerio", .done, "Connected\(protoNote).")
                 self.updateStep(
                     "tunnel",
                     .done,
@@ -932,8 +1010,8 @@ final class TunnelController: ObservableObject {
                 self.pinStatus("Tunnel ready — applying split…")
             }
 
-            // Retry apply: first attempt often races Kerio route install.
-            let maxAttempts = 6
+            // Retry apply briefly in case interface/subnet settle takes a tick.
+            let maxAttempts = 5
             var lastOutput = ""
             var applied = false
             for attempt in 1...maxAttempts {
@@ -959,7 +1037,6 @@ final class TunnelController: ObservableObject {
             DispatchQueue.main.async {
                 if work.isCancelled { return }
                 self.isWaitingForKerio = false
-                self.waitingForAccessibility = false
                 self.appendLog(lastOutput.isEmpty ? (applied ? "OK" : "Failed") : lastOutput)
                 self.setBusy(false)
                 self.detectApplied()
@@ -974,7 +1051,7 @@ final class TunnelController: ObservableObject {
                     ])
                     self.notify(
                         title: "Connect All",
-                        body: "VPN tunnel ready and split routes applied."
+                        body: "Kerio VPN tunnel ready and split routes applied."
                     )
                     self.learnPinFromSnapshot()
                     self.loadConnectedTimeline()
@@ -994,116 +1071,17 @@ final class TunnelController: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async(execute: work)
     }
 
-    /// Pause Connect All until Accessibility is granted, then retry bringing Kerio up.
-    private nonisolated func waitForAccessibilityAndRetryBringUp(
-        work: DispatchWorkItem,
-        backend: ConnectBackend,
-        systemVPNName: String,
-        openvpnPath: String,
-        kerioServer: String,
-        firstMessage: String
-    ) -> KerioLauncher.BringUpResult {
-        DispatchQueue.main.async {
-            self.waitingForAccessibility = true
-            self.sessionPhase = .waitingForPermission
-            self.canClickKerio = false
-            self.appendLog(firstMessage)
-            self.updateStep(
-                "kerio",
-                .running,
-                "Enable Accessibility for Kerio Split — Connect All continues automatically."
-            )
-            self.pinStatus("Waiting for Accessibility — turn it on, then return here")
-            KerioLauncher.openAccessibilitySettings()
-            self.notify(
-                title: "Accessibility needed",
-                body: "Enable Kerio Split in Privacy → Accessibility. Connect All will continue by itself."
-            )
-        }
-
-        // macOS often applies the toggle only after the Settings window loses focus / app returns.
-        let deadline = Date().addingTimeInterval(5 * 60)
-        var promptedRelaunch = false
-        while Date() < deadline {
-            if work.isCancelled { return KerioLauncher.BringUpResult(ok: false, needsAccessibility: true, message: "Cancelled") }
-
-            if KerioLauncher.isAccessibilityTrusted {
-                DispatchQueue.main.async {
-                    self.canClickKerio = true
-                    self.waitingForAccessibility = false
-                    self.sessionPhase = .connecting
-                    self.updateStep("kerio", .running, "Permission granted — starting Kerio…")
-                    self.pinStatus("Accessibility on — continuing Connect All…")
-                }
-                Thread.sleep(forTimeInterval: 0.4)
-                let retry = Self.bringUpVPN(
-                    backend: backend,
-                    systemVPNName: systemVPNName,
-                    openvpnPath: openvpnPath,
-                    kerioServer: kerioServer
-                )
-                if !retry.needsAccessibility {
-                    return retry
-                }
-                // Trusted but click still blocked — common until relaunch.
-                if !promptedRelaunch {
-                    promptedRelaunch = true
-                    DispatchQueue.main.async {
-                        self.waitingForAccessibility = true
-                        self.sessionPhase = .waitingForPermission
-                        self.updateStep(
-                            "kerio",
-                            .running,
-                            "macOS needs a relaunch after Accessibility. Tap Relaunch — Connect All resumes."
-                        )
-                        self.pinStatus("Relaunch Kerio Split to finish Connect All")
-                        UserDefaults.standard.set(true, forKey: Self.resumeConnectKey)
-                    }
-                }
-            }
-
-            Thread.sleep(forTimeInterval: 0.7)
-        }
-
-        return KerioLauncher.BringUpResult(
-            ok: false,
-            needsAccessibility: true,
-            message: "Accessibility was not enabled in time. Enable it, then tap Connect All again."
-        )
-    }
-
-    private func finishConnectBlockedOnAccessibility(message: String) {
-        isWaitingForKerio = false
-        waitingForAccessibility = false
-        setBusy(false)
-        sessionPhase = .idle
-        updateStep("kerio", .failed, message)
-        updateStep("tunnel", .skipped, "Tunnel waits until Kerio can be started.")
-        updateStep("split", .skipped, "Split waits until a VPN tunnel is connected.")
-        pinStatus(message, seconds: 14)
-    }
-
     func cancelConnectAll() {
         connectAllTask?.cancel()
         connectAllTask = nil
         isWaitingForKerio = false
-        waitingForAccessibility = false
-        UserDefaults.standard.set(false, forKey: Self.resumeConnectKey)
+        if config.options.connectBackend == .builtInKerio && BuiltInKerioManager.isEngineAlive() {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = BuiltInKerioManager.stop()
+            }
+        }
         setBusy(false)
-        resetToIdleTimeline(status: "Cancelled — connect the VPN first, then Connect All")
-    }
-
-    /// After Accessibility is toggled, macOS may require a relaunch before AX clicks work.
-    func relaunchToContinueConnect() {
-        UserDefaults.standard.set(true, forKey: Self.resumeConnectKey)
-        KerioLauncher.relaunchApp()
-    }
-
-    func openKerioClient() {
-        kerioClientInstalled = KerioLauncher.isInstalled
-        let result = KerioLauncher.openClient()
-        appendLog(result.message)
-        pinStatus(result.message, seconds: 6)
+        resetToIdleTimeline(status: "Connect cancelled")
     }
 
     func confirmDisconnect() {
@@ -1156,7 +1134,7 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    /// Restore split routes, then click Disconnect in the official VPN client (or stop L2TP/OpenVPN).
+    /// Restore split routes, then stop the built-in Kerio engine (or system VPN / OpenVPN).
     func disconnectAll() {
         guard !isBusy else { return }
         // Built-in outbound must drop with Disconnect All
@@ -1166,15 +1144,14 @@ final class TunnelController: ObservableObject {
         connectAllTask?.cancel()
         connectAllTask = nil
         isWaitingForKerio = false
-        waitingForAccessibility = false
         isTearingDown = true
-        // Critical: flight log showed Disconnect → immediately Connect All via auto-apply.
-        suppressAutoApplyUntil = Date().addingTimeInterval(90)
+        // Prevent auto-apply from bouncing back online while tearing down.
+        suppressAutoApplyUntil = Date().addingTimeInterval(30)
         autoApplyTriggered = true
         sessionPhase = .disconnecting
-        setBusy(true, watchdogSeconds: 70)
+        setBusy(true, watchdogSeconds: 45)
         FlightRecorder.log("disconnect", "start", [
-            "suppressAutoApplySec": "90",
+            "suppressAutoApplySec": "30",
             "sessionWas": kerioSessionConnected ? "1" : "0"
         ])
 
@@ -1183,8 +1160,8 @@ final class TunnelController: ObservableObject {
         pinStatus("Disconnect All — restoring routes, then stopping VPN…")
         loadDisconnectTimeline()
         updateStep("split", .running, "Removing split routes…")
-        updateStep("kerio", .pending, "Then disconnect the official VPN session.")
-        updateStep("tunnel", .pending, "Tunnel should drop after Disconnect.")
+        updateStep("kerio", .pending, "Then stop the Kerio VPN tunnel.")
+        updateStep("tunnel", .pending, "Confirm the tunnel interface has closed.")
 
         runEngine(arguments: ["restore"], keepBusy: true) { [weak self] ok, _ in
             guard let self else { return }
@@ -1200,12 +1177,9 @@ final class TunnelController: ObservableObject {
             self.pinStatus("Split off — disconnecting VPN…")
 
             DispatchQueue.global(qos: .userInitiated).async {
-                var stop = Self.bringDownVPN(backend: backend, systemVPNName: systemVPNName)
-                // Wait until scutil shows Disconnected — otherwise auto-apply reconnects instantly.
-                let deadline = Date().addingTimeInterval(20)
+                let stop = Self.bringDownVPN(backend: backend, systemVPNName: systemVPNName)
+                let deadline = Date().addingTimeInterval(10)
                 var stillUp = true
-                var clicks = 1
-                var lastRetry = Date()
                 while Date() < deadline {
                     let snap = Self.scanNetworkFull(
                         pinnedInterface: "",
@@ -1213,42 +1187,32 @@ final class TunnelController: ObservableObject {
                         ignoreInterfaces: [],
                         vpnRoutes: []
                     )
-                    if !snap.kerioSessionConnected {
+                    if !snap.kerioSessionConnected && !BuiltInKerioManager.isEngineAlive() {
                         stillUp = false
                         break
                     }
-                    if Date().timeIntervalSince(lastRetry) >= 5, clicks < 3 {
-                        lastRetry = Date()
-                        clicks += 1
-                        stop = Self.bringDownVPN(backend: backend, systemVPNName: systemVPNName)
-                        FlightRecorder.log("disconnect", "retry_click", [
-                            "n": "\(clicks)",
-                            "ok": stop.ok ? "1" : "0",
-                            "msg": stop.message
-                        ])
-                    }
-                    Thread.sleep(forTimeInterval: 0.5)
+                    Thread.sleep(forTimeInterval: 0.25)
                 }
                 FlightRecorder.log("disconnect", "wait_done", [
                     "stillUp": stillUp ? "1" : "0",
-                    "clicks": "\(clicks)",
                     "stopOk": stop.ok ? "1" : "0"
                 ])
                 DispatchQueue.main.async {
+                    self.builtInState = BuiltInKerioManager.readLiveState()
                     self.appendLog(stop.message)
                     if !stillUp {
                         self.updateStep("kerio", .done, stop.message)
-                        self.updateStep("tunnel", .done, "VPN session stopped.")
+                        self.updateStep("tunnel", .done, "VPN tunnel closed.")
                         self.pinStatus("Disconnect All complete")
                         self.notify(
                             title: "Disconnect All",
-                            body: "Split routes restored and VPN session stopped."
+                            body: "Split routes restored and VPN tunnel closed."
                         )
                         self.finishDisconnect(success: true)
                     } else {
                         self.updateStep("kerio", .failed, stop.message)
-                        self.updateStep("tunnel", .skipped, "Kerio session still Connected — click Disconnect in the menu bar if needed.")
-                        self.pinStatus("Split OFF — Kerio still Connected. Auto Connect is paused for 90s.", seconds: 14)
+                        self.updateStep("tunnel", .skipped, "VPN session still appears active.")
+                        self.pinStatus("Split OFF — VPN still appears active.", seconds: 12)
                         self.notify(title: "VPN still connected?", body: stop.message)
                         self.finishDisconnect(success: false)
                     }
@@ -1319,7 +1283,7 @@ final class TunnelController: ObservableObject {
         kerioSessionLabel = snap.kerioSessionLabel
         tunnelInterfaces = snap.allUtuns
         fullTunnelHijackSeen = snap.fullTunnelHijack
-        kerioClientInstalled = KerioLauncher.isInstalled
+        builtInState = BuiltInKerioManager.readLiveState()
 
         if snap.hasKerioTunnel && !wasSeen {
             kerioWasSeen = true
@@ -1457,7 +1421,6 @@ final class TunnelController: ObservableObject {
               helperReady,
               !autoApplyTriggered,
               sessionPhase != .connecting,
-              sessionPhase != .waitingForPermission,
               sessionPhase != .disconnecting else { return }
         autoApplyTriggered = true
         pinStatus("Kerio ready — auto-applying split…")
@@ -1802,6 +1765,35 @@ final class TunnelController: ObservableObject {
                 try? fileManager.copyItem(at: cfgSrc, to: exampleDst)
             }
         }
+
+        // Sync bundled keriosplit-vpn engine into Application Support/Helpers so root helper can launch it.
+        let vpnSrc = sourceRoot.appendingPathComponent("Helpers/keriosplit-vpn")
+        if fileManager.fileExists(atPath: vpnSrc.path) {
+            let helpersDir = supportRoot.appendingPathComponent("Helpers", isDirectory: true)
+            try? fileManager.createDirectory(at: helpersDir, withIntermediateDirectories: true)
+            let vpnDst = helpersDir.appendingPathComponent("keriosplit-vpn")
+            if vpnSrc.path != vpnDst.path {
+                let srcAttr = try? fileManager.attributesOfItem(atPath: vpnSrc.path)
+                let dstAttr = try? fileManager.attributesOfItem(atPath: vpnDst.path)
+                let srcSize = srcAttr?[.size] as? NSNumber
+                let dstSize = dstAttr?[.size] as? NSNumber
+                let srcDate = srcAttr?[.modificationDate] as? Date
+                let dstDate = dstAttr?[.modificationDate] as? Date
+                if !fileManager.isExecutableFile(atPath: vpnDst.path)
+                    || srcSize != dstSize
+                    || (srcDate != nil && dstDate != nil && srcDate! > dstDate!) {
+                    let tmpDst = helpersDir.appendingPathComponent(".keriosplit-vpn.tmp")
+                    try? fileManager.removeItem(at: tmpDst)
+                    do {
+                        try fileManager.copyItem(at: vpnSrc, to: tmpDst)
+                        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpDst.path)
+                        _ = try? fileManager.replaceItemAt(vpnDst, withItemAt: tmpDst)
+                    } catch {
+                        appendLog("Helper binary sync failed: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
     }
 
     private func runEngine(
@@ -1860,9 +1852,12 @@ final class TunnelController: ObservableObject {
     }
 
     private func loadConnectedTimeline() {
+        let detail = builtInState.isConnected
+            ? "Built-in Kerio connected (\(builtInState.server), v\(builtInState.protoVersion) · \(builtInState.cipher))."
+            : "VPN tunnel is connected."
         processSteps = [
             FlowStep(id: "allow", title: "Helper", detail: "Passwordless helper is active.", state: helperReady ? .done : .failed),
-            FlowStep(id: "kerio", title: "Kerio session", detail: "Official VPN client is connected.", state: .done),
+            FlowStep(id: "kerio", title: "Kerio VPN", detail: detail, state: .done),
             FlowStep(id: "tunnel", title: "Tunnel", detail: tunnelInterfaces.isEmpty ? "VPN tunnel detected" : "VPN tunnel up", state: kerioTunnelSeen ? .done : .running),
             FlowStep(id: "split", title: "Split routes", detail: "Only VPN routes use the tunnel.", state: .done)
         ]
@@ -2095,8 +2090,8 @@ final class TunnelController: ObservableObject {
         systemVPNName: String
     ) -> (ok: Bool, message: String) {
         switch backend {
-        case .kerioClient:
-            return KerioLauncher.stopOfficialSession()
+        case .builtInKerio:
+            return BuiltInKerioManager.stop()
         case .systemVPN:
             return StandardVPN.stopSystemVPN(named: systemVPNName)
         case .openvpnProfile:
@@ -2106,8 +2101,8 @@ final class TunnelController: ObservableObject {
 
     private nonisolated static func bringDownDetail(_ backend: ConnectBackend) -> String {
         switch backend {
-        case .kerioClient:
-            return "Clicking Disconnect in the official Kerio client…"
+        case .builtInKerio:
+            return "Stopping the built-in keriosplit-vpn tunnel…"
         case .systemVPN:
             return "Stopping the macOS L2TP/IPsec profile…"
         case .openvpnProfile:
@@ -2117,37 +2112,39 @@ final class TunnelController: ObservableObject {
 
     private nonisolated static func bringUpVPN(
         backend: ConnectBackend,
+        profile: KerioProfile?,
+        password: String,
         systemVPNName: String,
-        openvpnPath: String,
-        kerioServer: String
-    ) -> KerioLauncher.BringUpResult {
+        openvpnPath: String
+    ) -> (ok: Bool, message: String) {
         switch backend {
-        case .kerioClient:
-            return KerioLauncher.startOfficialSession(preferredServer: kerioServer)
+        case .builtInKerio:
+            guard let profile else {
+                return (false, "No Kerio server profile selected. Configure one in Settings.")
+            }
+            return BuiltInKerioManager.start(profile: profile, password: password)
         case .systemVPN:
-            let result = StandardVPN.connectSystemVPN(named: systemVPNName)
-            return KerioLauncher.BringUpResult(ok: result.ok, needsAccessibility: false, message: result.message)
+            return StandardVPN.connectSystemVPN(named: systemVPNName)
         case .openvpnProfile:
-            let result = StandardVPN.openOpenVPNProfile(openvpnPath, status: StandardVPN.probe())
-            return KerioLauncher.BringUpResult(ok: result.ok, needsAccessibility: false, message: result.message)
+            return StandardVPN.openOpenVPNProfile(openvpnPath, status: StandardVPN.probe())
         }
     }
 
-    private nonisolated static func bringUpDetail(_ backend: ConnectBackend, persistent _: Bool) -> String {
+    private nonisolated static func bringUpDetail(_ backend: ConnectBackend) -> String {
         switch backend {
-        case .kerioClient:
-            return "Starting official Kerio client, then split. Click Connect in Kerio if the session does not start."
+        case .builtInKerio:
+            return "Connecting directly to Kerio Control (TLS/UDP 4090, AES-128-GCM)…"
         case .systemVPN:
-            return "Starting macOS L2TP/IPsec VPN via scutil (never the Kerio NE profile)."
+            return "Starting macOS L2TP/IPsec VPN via scutil."
         case .openvpnProfile:
             return "Opening the OpenVPN profile in Tunnelblick/Viscosity."
         }
     }
 
-    private nonisolated static func bringUpStatus(_ backend: ConnectBackend, persistent _: Bool) -> String {
+    private nonisolated static func bringUpStatus(_ backend: ConnectBackend) -> String {
         switch backend {
-        case .kerioClient:
-            return "Starting official Kerio client, then split…"
+        case .builtInKerio:
+            return "Connect All — connecting built-in Kerio VPN, then split…"
         case .systemVPN:
             return "Starting macOS VPN profile…"
         case .openvpnProfile:
@@ -2155,10 +2152,10 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    private nonisolated static func waitStatus(_ backend: ConnectBackend, remaining: Int, persistent _: Bool) -> String {
+    private nonisolated static func waitStatus(_ backend: ConnectBackend, remaining: Int) -> String {
         switch backend {
-        case .kerioClient:
-            return "Waiting for official Kerio tunnel — click Connect in Kerio if needed (\(remaining)s)"
+        case .builtInKerio:
+            return "Handshaking with Kerio Control (\(remaining)s)…"
         case .systemVPN:
             return "Waiting for macOS VPN tunnel (\(remaining)s)"
         case .openvpnProfile:
@@ -2166,13 +2163,10 @@ final class TunnelController: ObservableObject {
         }
     }
 
-    private nonisolated static func timeoutStatus(_ backend: ConnectBackend, clicks: Int = 0, gaveUp: Bool = false) -> String {
+    private nonisolated static func timeoutStatus(_ backend: ConnectBackend) -> String {
         switch backend {
-        case .kerioClient:
-            if clicks > 0 {
-                return "Kerio did not connect after \(clicks) Connect attempt(s). The problem is on the Kerio side (server unreachable, bad login, or the client is stuck). Quit and reopen Kerio, connect there once, then tap Connect All."
-            }
-            return "Kerio Split cannot log in; click Connect in Kerio"
+        case .builtInKerio:
+            return "Kerio Control VPN did not finish connecting in time — verify server address, port 4090 (TCP+UDP), credentials, and pinned certificate."
         case .systemVPN:
             return "macOS VPN did not come up — add L2TP over IPsec in System Settings (GFI 118441)"
         case .openvpnProfile:
@@ -2193,9 +2187,10 @@ final class TunnelController: ObservableObject {
         let activeName = outboundStore.profiles.first(where: { $0.id == outboundStore.activeProfileId })?.name ?? ""
         scenario = ScenarioEngine.evaluate(
             helperReady: helperReady,
-            canClickKerio: canClickKerio,
+            builtInEngineReady: builtInEngineReady,
+            builtInProfileReady: builtInProfileReady,
+            connectBackend: config.options.connectBackend,
             sessionPhase: sessionPhase,
-            waitingForAccessibility: waitingForAccessibility,
             isActive: isActive,
             snapshot: networkSnapshot,
             outboundMode: config.options.outboundMode,
@@ -2216,12 +2211,12 @@ final class TunnelController: ObservableObject {
     func refreshDiagnostics() {
         diagnosticReport = NetworkSense.diagnose(
             helperReady: helperReady,
-            canClickKerio: canClickKerio,
+            builtInEngineReady: builtInEngineReady,
+            builtInProfileReady: builtInProfileReady,
             isActive: isActive,
             snapshot: networkSnapshot,
             vpnRoutes: config.vpnRoutes,
-            connectivity: connectivity,
-            kerioInstalled: kerioClientInstalled
+            connectivity: connectivity
         )
     }
 
@@ -2237,6 +2232,7 @@ final class TunnelController: ObservableObject {
     func copyFlightLog() {
         refreshDiagnostics()
         probeNetwork()
+        let vpnLog = BuiltInKerioManager.readLogTail(lines: 40)
         let extra = [
             diagnosticReport.plainText,
             "",
@@ -2246,8 +2242,11 @@ final class TunnelController: ObservableObject {
             "=== engine log ===",
             log.isEmpty ? "(empty)" : log,
             "",
-            "=== kerio env ===",
-            KerioLauncher.environmentDump()
+            "=== keriosplit-vpn env ===",
+            BuiltInKerioManager.environmentDump(),
+            "",
+            "=== keriosplit-vpn log ===",
+            vpnLog.isEmpty ? "(empty)" : vpnLog
         ].joined(separator: "\n")
         let text = FlightRecorder.exportText(extra: extra)
         NSPasteboard.general.clearContents()
@@ -2266,10 +2265,8 @@ final class TunnelController: ObservableObject {
     func performScenarioAction(_ action: ScenarioAction) {
         switch action.kind {
         case .installHelper: installHelper()
-        case .openAccessibility: grantClickKerio()
         case .connectAll: connectAll()
         case .disconnectAll: requestDisconnect()
-        case .openKerio: openKerioClient()
         case .repairRoutes: repairRoutes()
         case .openOutbound:
             NotificationCenter.default.post(name: .kerioSplitNavigate, object: AppSection.outbound)

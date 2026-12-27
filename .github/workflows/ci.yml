@@ -54,6 +54,14 @@ jobs:
       - name: unit tests
         run: make test-core
 
+  vpn-core-tests:
+    name: Built-in Kerio VPN core (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo test
+        run: cargo test --manifest-path vpn-core/Cargo.toml
+
   linux-docker-smoke:
     name: Linux route smoke (Docker)
     runs-on: ubuntu-latest

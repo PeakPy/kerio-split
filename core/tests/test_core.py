@@ -18,6 +18,16 @@ class ConfigTests(unittest.TestCase):
         cfg = SplitConfig.load(ROOT / "config" / "config.example.json")
         self.assertIn("192.168.70.0/24", cfg.vpn_routes)
         self.assertTrue(cfg.remove_full_tunnel)
+        self.assertEqual(cfg.connect_backend, "builtInKerio")
+
+    def test_legacy_kerio_client_backend_migrates(self):
+        legacy = Path("/tmp/keriosplit-legacy-backend.json")
+        legacy.write_text(
+            '{"vpnRoutes":["10.0.0.0/8"],"bypassRoutes":[],"options":{"connectBackend":"kerioClient"}}',
+            encoding="utf-8",
+        )
+        cfg = SplitConfig.load(legacy)
+        self.assertEqual(cfg.connect_backend, "builtInKerio")
 
     def test_rejects_bad_cidr(self):
         path = ROOT / "config" / "config.example.json"

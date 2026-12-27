@@ -15,7 +15,7 @@
     "launchAtLogin": false,
     "showMenuBar": true,
     "notifyOnChange": true,
-    "connectBackend": "kerioClient",
+    "connectBackend": "builtInKerio",
     "systemVPNName": "",
     "openvpnConfigPath": "",
     "kerioInterface": "",

@@ -207,14 +207,35 @@ enum NetworkSense {
             guard let dest = line.split(whereSeparator: \.isWhitespace).first else { return false }
             return dest == "0/1" || dest == "128.0/1"
         }
-        snap.kerioDaemonRunning = box.daemon
+        let builtIn = BuiltInKerioManager.readLiveState()
+        let builtInAlive = BuiltInKerioManager.isEngineAlive()
+        snap.kerioDaemonRunning = builtInAlive || box.daemon
 
         let session = parseKerioSession(ncList)
-        snap.kerioSessionConnected = session.connected
-        snap.kerioSessionLabel = session.label
         snap.vpnSessions = parseAllVPNSessions(ncList)
-        if session.connected {
-            snap.tunnelEvidence.append("scutil: Kerio session Connected (\(session.label))")
+
+        if builtIn.isConnected {
+            let label = builtIn.server.isEmpty ? "Built-in Kerio" : builtIn.server
+            snap.kerioSessionConnected = true
+            snap.kerioSessionLabel = label
+            snap.tunnelEvidence.append(
+                "built-in keriosplit-vpn: \(builtIn.interface) (\(builtIn.localIp) gw \(builtIn.gateway), v\(builtIn.protoVersion) \(builtIn.cipher))"
+            )
+            let builtInSession = VPNSession(
+                id: "builtin-kerio-\(label)",
+                name: label,
+                provider: "keriosplit-vpn",
+                isConnected: true,
+                kind: .kerio,
+                detail: "Built-in \(builtIn.cipher.isEmpty ? "AES-128-GCM" : builtIn.cipher) (v\(builtIn.protoVersion))"
+            )
+            snap.vpnSessions.insert(builtInSession, at: 0)
+        } else {
+            snap.kerioSessionConnected = session.connected
+            snap.kerioSessionLabel = session.label
+            if session.connected {
+                snap.tunnelEvidence.append("scutil: VPN session Connected (\(session.label))")
+            }
         }
 
         parseDefaults(routes: routes, into: &snap)
@@ -229,11 +250,24 @@ enum NetworkSense {
         let pinIf = pinnedInterface.trimmingCharacters(in: .whitespacesAndNewlines)
         let pinGw = pinnedGateway.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1) Strongest: routing table maps configured VPN CIDRs → iface/gw
+        // 0) Built-in keriosplit-vpn knows its exact utun interface and gateway
+        if builtIn.isConnected,
+           !builtIn.interface.isEmpty,
+           !kerioIgnore.contains(builtIn.interface),
+           interfaceHasIPv4(builtIn.interface, ifconfig: ifconfig) {
+            snap.kerioInterface = builtIn.interface
+            if !builtIn.gateway.isEmpty {
+                snap.kerioGateway = builtIn.gateway
+            }
+        }
+
+        // 1) Strongest fallback: routing table maps configured VPN CIDRs → iface/gw
         let cidrOnly = vpnRoutes.filter { AppConfig.isValidHostOrCIDR($0) }
         if let hit = findIfaceForVPNRoutes(cidrOnly, routes: routes, ignore: kerioIgnore) {
-            snap.kerioInterface = hit.iface
-            snap.kerioGateway = hit.gateway
+            if snap.kerioInterface.isEmpty {
+                snap.kerioInterface = hit.iface
+                snap.kerioGateway = hit.gateway
+            }
             snap.managedRoutesPresent = hit.matched
             snap.tunnelEvidence.append("routes: \(hit.matched.joined(separator: ", ")) → \(hit.iface) via \(hit.gateway)")
         }
@@ -257,7 +291,7 @@ enum NetworkSense {
         }
 
         // 4) Session connected + pick best utun (prefer non-ignored with IPv4)
-        if snap.kerioInterface.isEmpty, session.connected {
+        if snap.kerioInterface.isEmpty, snap.kerioSessionConnected {
             if let best = utuns.first(where: { !kerioIgnore.contains($0) }) {
                 snap.kerioInterface = best
                 snap.tunnelEvidence.append("session Connected → iface \(best)")
@@ -272,9 +306,7 @@ enum NetworkSense {
             snap.managedRoutesPresent = []
         }
 
-        // Do NOT treat "daemon running" alone as a tunnel — kvpncsvc stays up while Disconnected.
-
-        // Gateway: prefer live route hit, then pin only when iface is actually up
+        // Gateway: prefer live built-in/route hit, then pin only when iface is actually up
         if snap.kerioGateway.isEmpty, !pinGw.isEmpty, !snap.kerioInterface.isEmpty {
             snap.kerioGateway = pinGw
         } else if snap.kerioGateway.isEmpty, let gw = gatewayForPrefix("0/1", routes: routes) {
@@ -326,12 +358,12 @@ enum NetworkSense {
 
     static func diagnose(
         helperReady: Bool,
-        canClickKerio: Bool,
+        builtInEngineReady: Bool,
+        builtInProfileReady: Bool,
         isActive: Bool,
         snapshot: NetworkSnapshot,
         vpnRoutes: [String],
-        connectivity: ConnectivityReport,
-        kerioInstalled: Bool
+        connectivity: ConnectivityReport
     ) -> DiagnosticReport {
         var items: [DiagnosticItem] = []
 
@@ -339,38 +371,38 @@ enum NetworkSense {
             id: "helper",
             title: "Route helper",
             status: helperReady ? .ok : .fail,
-            detail: helperReady ? "Passwordless helper ready" : "Not installed — Connect All cannot apply routes"
+            detail: helperReady ? "Passwordless helper ready" : "Not installed — Connect All cannot start tunnel or apply routes"
         ))
 
         items.append(DiagnosticItem(
-            id: "client",
-            title: "Kerio client",
-            status: kerioInstalled ? .ok : .fail,
-            detail: kerioInstalled ? "Official Kerio VPN Client is installed" : "Kerio Control VPN Client not found"
+            id: "engine",
+            title: "Built-in Kerio VPN engine",
+            status: builtInEngineReady ? .ok : .fail,
+            detail: builtInEngineReady ? "keriosplit-vpn binary ready (direct TCP/UDP 4090, AES-128-GCM)" : "keriosplit-vpn binary not found"
         ))
 
         items.append(DiagnosticItem(
-            id: "daemon",
-            title: "Kerio daemon (kvpncsvc)",
-            status: snapshot.kerioDaemonRunning ? .ok : .warn,
-            detail: snapshot.kerioDaemonRunning ? "Running" : "Not running — open Kerio and Connect"
+            id: "profile",
+            title: "Kerio profile",
+            status: builtInProfileReady ? .ok : .warn,
+            detail: builtInProfileReady ? "Server, credentials, and pinned TLS fingerprint configured" : "Configure server, credentials, and pinned certificate in Settings"
         ))
 
         items.append(DiagnosticItem(
             id: "session",
-            title: "Kerio session (scutil)",
-            status: snapshot.kerioSessionConnected ? .ok : .fail,
+            title: "Kerio session",
+            status: snapshot.kerioSessionConnected ? .ok : .info,
             detail: snapshot.kerioSessionConnected
-                ? "Connected — \(snapshot.kerioSessionLabel.isEmpty ? "Kerio VPN" : snapshot.kerioSessionLabel)"
+                ? "Connected — \(snapshot.kerioSessionLabel.isEmpty ? "Built-in Kerio" : snapshot.kerioSessionLabel)"
                 : "Disconnected"
         ))
 
         items.append(DiagnosticItem(
             id: "tunnel",
             title: "Tunnel interface",
-            status: snapshot.kerioInterface.isEmpty ? .fail : .ok,
+            status: snapshot.kerioInterface.isEmpty ? .info : .ok,
             detail: snapshot.kerioInterface.isEmpty
-                ? "No Kerio utun/kvnet with IPv4"
+                ? "No active Kerio utun"
                 : "\(snapshot.kerioInterface) addr \(snapshot.kerioTunnelAddress.isEmpty ? "?" : snapshot.kerioTunnelAddress) gw \(snapshot.kerioGateway.isEmpty ? "?" : snapshot.kerioGateway)"
         ))
 
@@ -405,7 +437,7 @@ enum NetworkSense {
                 : "Tunnel up — split not applied yet (\(vpnRoutes.count) configured)"
         } else {
             routeStatus = .info
-            routeDetail = "\(vpnRoutes.count) configured — waiting for Kerio Connect"
+            routeDetail = "\(vpnRoutes.count) configured — waiting for Connect All"
         }
         items.append(DiagnosticItem(id: "routes", title: "VPN routes", status: routeStatus, detail: routeDetail))
 
@@ -414,13 +446,6 @@ enum NetworkSense {
             title: "Split state",
             status: isActive ? .ok : .info,
             detail: isActive ? "Split ON" : "Split OFF"
-        ))
-
-        items.append(DiagnosticItem(
-            id: "ax",
-            title: "Accessibility",
-            status: canClickKerio ? .ok : .warn,
-            detail: canClickKerio ? "Can click Kerio menu" : "Off — Connect All cannot click Kerio"
         ))
 
         let defaultOnSecondary = !snapshot.defaultOnLAN
@@ -491,17 +516,21 @@ enum NetworkSense {
 
         var report = DiagnosticReport(items: items, generatedAt: Date())
 
-        if !kerioInstalled {
-            report.summary = "Kerio client missing"
-            report.suggestedFix = "Install Kerio Control VPN Client, then reopen Kerio Split."
+        if !helperReady {
+            report.summary = "Setup incomplete"
+            report.suggestedFix = "Install the route helper (one Mac password)."
+        } else if !builtInEngineReady {
+            report.summary = "Built-in VPN engine missing"
+            report.suggestedFix = "Rebuild or reinstall Kerio Split so keriosplit-vpn is bundled."
+        } else if !builtInProfileReady && !snapshot.hasKerioTunnel {
+            report.summary = "No Kerio server configured"
+            report.suggestedFix = "Open Settings → Built-in Kerio VPN to add your server, credentials, and pinned certificate."
         } else if !snapshot.kerioSessionConnected && snapshot.kerioInterface.isEmpty {
             report.summary = "Kerio is not connected"
-            report.suggestedFix = canClickKerio
-                ? "Tap Connect All, or Connect from the Kerio menu bar icon."
-                : "Connect in Kerio manually, or enable Accessibility and tap Connect All."
+            report.suggestedFix = "Tap Connect All to open the built-in Kerio tunnel and apply split routes."
         } else if snapshot.hasKerioTunnel && !isActive {
             report.summary = "Kerio is up — split is off"
-            report.suggestedFix = helperReady ? "Tap Connect All (or Apply) to pin only your VPN routes." : "Install the route helper, then Apply."
+            report.suggestedFix = "Tap Connect All (or Apply Split) to route only your VPN networks through Kerio."
         } else if snapshot.conflict {
             report.summary = "Routing conflict"
             report.suggestedFix = "Tap Repair routes on Overview, or Disconnect All and Connect All again."
@@ -509,14 +538,11 @@ enum NetworkSense {
             report.summary = "Healthy — Kerio split + external VPN coexistence"
             report.suggestedFix = "Corporate CIDRs use Kerio (\(snapshot.kerioInterface.isEmpty ? "tunnel" : snapshot.kerioInterface)); general internet uses \(snapshot.defaultInterface). No action needed."
         } else if isActive && snapshot.hasKerioTunnel {
-            report.summary = "Healthy — Kerio tunnel + split look good"
+            report.summary = "Healthy — Built-in Kerio tunnel + split look good"
             report.suggestedFix = ""
-        } else if !helperReady {
-            report.summary = "Setup incomplete"
-            report.suggestedFix = "Install the route helper (one Mac password)."
         } else {
-            report.summary = "Idle — waiting for Kerio"
-            report.suggestedFix = "Connect Kerio, then Connect All."
+            report.summary = "Idle — ready to connect"
+            report.suggestedFix = "Tap Connect All."
         }
 
         return report

@@ -33,6 +33,20 @@ python -m keriosplit ping --platform dry-run
 
 Until the WinAPI engine exists, use `--platform dry-run` to validate shared config/CLI.
 
+## Direct Kerio VPN on Windows (`wintun.dll`)
+
+`vpn-core/` supports Windows natively via `wintun.dll` (no official Kerio VPN Client required):
+
+1. Build on Windows with `cargo build --release --manifest-path vpn-core/Cargo.toml`
+2. Place official `wintun.dll` (matching your CPU arch) next to `keriosplit-vpn.exe`
+3. Run from an elevated prompt:
+
+```bat
+keriosplit-vpn.exe probe-cert --server vpn.company.com --port 4090
+set KERIO_VPN_PASSWORD=...
+keriosplit-vpn.exe connect --server vpn.company.com --username alice --cert-sha256 "AA:BB:..." --routes 192.168.70.0/24
+```
+
 ## Shared tests (on macOS)
 
 ```bash
