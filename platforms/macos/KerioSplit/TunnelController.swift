@@ -128,7 +128,7 @@ final class TunnelController: ObservableObject {
     var configPathDisplay: String { configURL.path }
 
     var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.1"
     }
 
     var menuBarSubtitle: String {
@@ -1919,6 +1919,17 @@ final class TunnelController: ObservableObject {
               sessionPhase == .idle || sessionPhase == .connected else {
             if !up { resetLiveness() }
             return
+        }
+        // Built-in keriosplit-vpn maintains its own encrypted 5s UDP keepalive + 33s watchdog.
+        // If it received a real UDP packet/keepalive from the Kerio server recently, the tunnel
+        // is proven alive even when the corporate subnet blocks ICMP ping.
+        let builtIn = BuiltInKerioManager.readLiveState()
+        if builtIn.isConnected, BuiltInKerioManager.isEngineAlive(), builtIn.lastUdpRxAt > 0 {
+            let now = UInt64(Date().timeIntervalSince1970)
+            if now >= builtIn.lastUdpRxAt && (now - builtIn.lastUdpRxAt) <= 35 {
+                applyLiveness(ok: true)
+                return
+            }
         }
         let snap = networkSnapshot
         let targets = ConnectivityProbe.kerioProbeTargets(

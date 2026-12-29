@@ -1,3 +1,3 @@
 """Kerio Split shared core — config + engine contract + CLI."""
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"

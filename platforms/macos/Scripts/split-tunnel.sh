@@ -285,17 +285,41 @@ read_bypass_routes() {
   json_list bypassRoutes
 }
 
+scutil_lan_field() {
+  local want="$1" k dict ifc gw
+  while IFS= read -r k; do
+    [[ -n "$k" ]] || continue
+    dict="$(scutil <<< "show $k" 2>/dev/null || true)"
+    ifc="$(printf '%s\n' "$dict" | awk -F' : ' '/^[[:space:]]*InterfaceName :/{print $2; exit}')"
+    gw="$(printf '%s\n' "$dict" | awk -F' : ' '/^[[:space:]]*Router :/{print $2; exit}')"
+    if [[ "$ifc" =~ ^en[0-9]+$ && "$gw" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      if [[ "$want" == "gw" ]]; then echo "$gw"; else echo "$ifc"; fi
+      return 0
+    fi
+  done < <(scutil <<< "list State:/Network/Service/.*/IPv4" 2>/dev/null | awk '{print $NF}')
+  return 1
+}
+
 lan_default_gateway() {
-  netstat -rn -f inet 2>/dev/null | awk '$1=="default" && $4 ~ /^en[0-9]+$/ { print $2; exit }'
+  local gw
+  gw="$(netstat -rn -f inet 2>/dev/null | awk '$1=="default" && $4 ~ /^en[0-9]+$/ && $2 ~ /^[0-9]+\./ { print $2; exit }')"
+  if [[ -n "$gw" ]]; then echo "$gw"; return 0; fi
+  scutil_lan_field gw
 }
 lan_default_interface() {
-  netstat -rn -f inet 2>/dev/null | awk '$1=="default" && $4 ~ /^en[0-9]+$/ { print $4; exit }'
+  local ifc
+  ifc="$(netstat -rn -f inet 2>/dev/null | awk '$1=="default" && $4 ~ /^en[0-9]+$/ && $2 ~ /^[0-9]+\./ { print $4; exit }')"
+  if [[ -n "$ifc" ]]; then echo "$ifc"; return 0; fi
+  scutil_lan_field ifc
+}
+primary_default_interface() {
+  netstat -rn -f inet 2>/dev/null | awk '$1=="default" { print $4; exit }'
 }
 vpn_fulltunnel_gateway() {
   netstat -rn -f inet 2>/dev/null | awk '$1=="0/1" { print $2; exit }'
 }
 vpn_fulltunnel_interface() {
-  netstat -rn -f inet 2>/dev/null | awk '$1=="0/1" { print $NF; exit }'
+  netstat -rn -f inet 2>/dev/null | awk '$1=="0/1" { print $4; exit }'
 }
 
 BEFORE_DEFAULT_GW=""; BEFORE_DEFAULT_IF=""; BEFORE_IFACES=""
@@ -360,19 +384,20 @@ PY
 
 detect_vpn_interface() {
   local pinned builtin_if from_route ifc inet
+  # Built-in keriosplit-vpn engine state takes top precedence when live so a stale
+  # auto-pin (e.g. utun4 now owned by another VPN) never hijacks our routes.
+  builtin_if="$(builtin_vpn_field interface || true)"
+  if [[ -n "$builtin_if" ]] && ! iface_ignored "$builtin_if"; then
+    if ifconfig "$builtin_if" 2>/dev/null | grep -q 'inet '; then
+      echo "$builtin_if"; return 0
+    fi
+  fi
   pinned="$(json_opt_str kerioInterface || true)"
   if [[ -n "$pinned" ]]; then
     if ifconfig "$pinned" 2>/dev/null | grep -q 'inet '; then
       echo "$pinned"; return 0
     fi
     log "pinned iface $pinned has no IPv4 — falling back to auto-detect"
-  fi
-  # Built-in keriosplit-vpn engine state takes precedence when live.
-  builtin_if="$(builtin_vpn_field interface || true)"
-  if [[ -n "$builtin_if" ]] && ! iface_ignored "$builtin_if"; then
-    if ifconfig "$builtin_if" 2>/dev/null | grep -q 'inet '; then
-      echo "$builtin_if"; return 0
-    fi
   fi
   # Prefer saved VPN_IF from last apply if still up and not ignored
   load_state
@@ -409,13 +434,13 @@ detect_vpn_interface() {
 
 detect_vpn_gateway() {
   local pinned builtin_gw gw ifc inet
-  pinned="$(json_opt_str kerioGateway || true)"
-  if [[ -n "$pinned" ]]; then
-    echo "$pinned"; return 0
-  fi
   builtin_gw="$(builtin_vpn_field gateway || true)"
   if [[ -n "$builtin_gw" ]]; then
     echo "$builtin_gw"; return 0
+  fi
+  pinned="$(json_opt_str kerioGateway || true)"
+  if [[ -n "$pinned" ]]; then
+    echo "$pinned"; return 0
   fi
   gw="$(vpn_fulltunnel_gateway || true)"
   [[ -n "$gw" ]] && { echo "$gw"; return 0; }
@@ -466,23 +491,45 @@ ensure_state() {
 }
 
 delete_full_tunnel_hijack() {
-  local vpn_gw="$1" vpn_if="$2"
-  [[ -n "$vpn_gw" ]] && {
-    route -n delete -net 0.0.0.0/1 "$vpn_gw" >/dev/null 2>&1 || true
-    route -n delete -net 128.0.0.0/1 "$vpn_gw" >/dev/null 2>&1 || true
-  }
-  [[ -n "$vpn_if" ]] && {
-    route -n delete -net 0.0.0.0/1 -interface "$vpn_if" >/dev/null 2>&1 || true
-    route -n delete -net 128.0.0.0/1 -interface "$vpn_if" >/dev/null 2>&1 || true
+  local vpn_gw="$1" vpn_if="$2" hijack_if hijack_gw
+  hijack_if="$(vpn_fulltunnel_interface || true)"
+  hijack_gw="$(vpn_fulltunnel_gateway || true)"
+
+  # Never strip 0/1 + 128/1 belonging to a DIFFERENT (external) VPN tunnel.
+  if [[ -n "$hijack_if" && -n "$vpn_if" && "$hijack_if" != "$vpn_if" && "$hijack_gw" != "$vpn_gw" ]]; then
+    log "kept external VPN 0/1 route on $hijack_if (Kerio is $vpn_if)"
+    return 0
+  fi
+
+  local removed=0
+  if [[ -n "$vpn_gw" ]]; then
+    route -n delete -net 0.0.0.0/1 "$vpn_gw" >/dev/null 2>&1 && removed=1 || true
+    route -n delete -net 128.0.0.0/1 "$vpn_gw" >/dev/null 2>&1 && removed=1 || true
+  fi
+  if [[ -n "$vpn_if" ]]; then
+    route -n delete -net 0.0.0.0/1 -interface "$vpn_if" >/dev/null 2>&1 && removed=1 || true
+    route -n delete -net 128.0.0.0/1 -interface "$vpn_if" >/dev/null 2>&1 && removed=1 || true
     route -n delete default -ifscope "$vpn_if" >/dev/null 2>&1 || true
-  }
-  route -n delete -net 0.0.0.0/1 >/dev/null 2>&1 || true
-  route -n delete -net 128.0.0.0/1 >/dev/null 2>&1 || true
-  log "removed full-tunnel hijack"
+  fi
+  if [[ -n "$hijack_if" && ( "$hijack_if" == "$vpn_if" || "$hijack_gw" == "$vpn_gw" ) ]]; then
+    route -n delete -net 0.0.0.0/1 >/dev/null 2>&1 && removed=1 || true
+    route -n delete -net 128.0.0.0/1 >/dev/null 2>&1 && removed=1 || true
+  fi
+  if [[ "$removed" -eq 1 ]]; then
+    log "removed full-tunnel hijack"
+  fi
 }
 
 restore_lan_default() {
+  local vpn_if="${1:-}"
   load_state
+  local primary_if
+  primary_if="$(primary_default_interface || true)"
+  # If another VPN (not Kerio) owns the primary default route, preserve dual-VPN coexistence.
+  if [[ -n "$primary_if" && "$primary_if" != "$vpn_if" && ! "$primary_if" =~ ^en[0-9]+$ ]]; then
+    log "external VPN default on $primary_if preserved"
+    return 0
+  fi
   # The live LAN gateway wins: a saved one goes stale after switching Wi-Fi / hotspot.
   local gw
   gw="$(lan_default_gateway || true)"
@@ -508,6 +555,12 @@ apply_dns() {
     # shellcheck disable=SC2086
     networksetup -setdnsservers "$svc" $custom 2>/dev/null || true
     log "DNS on $svc → $custom"
+    return 0
+  fi
+
+  # Built-in keriosplit-vpn never alters macOS Wi-Fi DNS, so avoid unnecessary
+  # DNS resets that could disturb an active external VPN's resolver.
+  if [[ -n "$(builtin_vpn_field interface || true)" ]]; then
     return 0
   fi
 
@@ -567,7 +620,7 @@ cmd_apply() {
     delete_full_tunnel_hijack "$vpn_gw" "$vpn_if"
   fi
   if [[ "$(json_opt_bool restoreLanDefault true)" == "true" ]]; then
-    restore_lan_default
+    restore_lan_default "$vpn_if"
   fi
   if [[ "$(json_opt_bool restoreLanDns true)" == "true" ]]; then
     apply_dns
@@ -595,8 +648,8 @@ cmd_apply() {
   log "split tunnel applied"
   echo "---- verify ----"
   echo -n "1.1.1.1 → "; route -n get 1.1.1.1 2>/dev/null | awk '/interface:/{print $2}'
-  echo "hijack 0/1: $(netstat -rn -f inet | awk '$1=="0/1"{print "yes"; exit} END{if(!found){}}')"
-  netstat -rn -f inet | awk '$1=="0/1"{print "yes"; found=1} END{if(!found) print "no"}'
+  echo -n "hijack 0/1: "
+  netstat -rn -f inet | awk -v vif="$vpn_if" '$1=="0/1" && $4==vif {print "yes"; found=1; exit} END{if(!found) print "no"}'
 }
 
 cmd_restore() {
@@ -605,14 +658,22 @@ cmd_restore() {
   load_state
   local was_applied=0
   grep -q "^APPLIED_AT=" "$STATE_FILE" 2>/dev/null && was_applied=1
-  local live_gw
+  local primary_if live_gw
+  primary_if="$(primary_default_interface || true)"
   live_gw="$(lan_default_gateway || true)"
   live_gw="${live_gw:-${BEFORE_DEFAULT_GW:-}}"
-  if [[ -n "$live_gw" ]] && ! netstat -rn -f inet 2>/dev/null | awk -v g="$live_gw" '$1=="default" && $2==g && $4 ~ /^en/ { f=1 } END{ exit !f }'; then
-    route -n add default "$live_gw" >/dev/null 2>&1 || route -n change default "$live_gw" >/dev/null 2>&1 || true
+  # Never overwrite an active external VPN's default route on restore.
+  if [[ -z "$primary_if" || "$primary_if" == "${VPN_IF:-}" ]]; then
+    if [[ -n "$live_gw" ]] && ! netstat -rn -f inet 2>/dev/null | awk -v g="$live_gw" '$1=="default" && $2==g && $4 ~ /^en/ { f=1 } END{ exit !f }'; then
+      route -n add default "$live_gw" >/dev/null 2>&1 || route -n change default "$live_gw" >/dev/null 2>&1 || true
+    fi
   fi
+  local custom_dns
+  custom_dns="$(json_dns | tr '\n' ' ' | xargs 2>/dev/null || true)"
   if [[ "$was_applied" -eq 1 && "$(json_opt_bool restoreLanDns true)" == "true" && -n "${BEFORE_DNS_SERVICE:-}" ]]; then
-    restore_saved_dns "$BEFORE_DNS_SERVICE"
+    if [[ -n "$custom_dns" || -z "$(builtin_vpn_field interface || true)" ]]; then
+      restore_saved_dns "$BEFORE_DNS_SERVICE"
+    fi
   fi
   # Clear applied marker so the app no longer thinks split is ON.
   if [[ -f "$STATE_FILE" ]]; then

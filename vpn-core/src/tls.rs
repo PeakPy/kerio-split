@@ -207,14 +207,50 @@ pub async fn connect_tls(
     }
 }
 
-pub async fn probe_certificate(host: &str, port: u16, wait: Duration) -> Result<CertInfo> {
-    let addr = format!("{}:{}", host, port);
-    let tcp = timeout(wait, TcpStream::connect(&addr))
-        .await
-        .map_err(|_| anyhow!("TCP connect to {} timed out", addr))?
-        .with_context(|| format!("TCP connect to {} failed", addr))?;
-    let (_tls, info) = connect_tls(tcp, host, VerifyMode::Probe, wait).await?;
-    Ok(info)
+pub async fn probe_certificate(
+    host: &str,
+    port: u16,
+    wait: Duration,
+    bind_interface: Option<&str>,
+) -> Result<CertInfo> {
+    let underlay = crate::underlay::discover_underlay(bind_interface);
+    let allow_fallback = underlay
+        .as_ref()
+        .map(|u| u.external_vpn_active)
+        .unwrap_or(false)
+        && bind_interface
+            .map(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("auto"))
+            .unwrap_or(true);
+    let primary_wait = if allow_fallback {
+        wait.min(Duration::from_secs(6))
+    } else {
+        wait
+    };
+
+    let primary = async {
+        let (ip, _) = crate::underlay::resolve_server_ipv4(host, port, underlay.as_ref()).await?;
+        let remote = std::net::SocketAddr::new(IpAddr::V4(ip), port);
+        let tcp = crate::underlay::connect_tcp(remote, underlay.as_ref(), primary_wait).await?;
+        let (_tls, info) = connect_tls(tcp, host, VerifyMode::Probe, primary_wait).await?;
+        Ok::<CertInfo, anyhow::Error>(info)
+    }
+    .await;
+
+    match primary {
+        Ok(info) => Ok(info),
+        Err(primary_err) if allow_fallback => {
+            let fallback = async {
+                let ip = crate::underlay::lookup_system_ipv4(host, port).await?;
+                let remote = std::net::SocketAddr::new(IpAddr::V4(ip), port);
+                let tcp = crate::underlay::connect_tcp(remote, None, wait).await?;
+                let (_tls, info) = connect_tls(tcp, host, VerifyMode::Probe, wait).await?;
+                Ok::<CertInfo, anyhow::Error>(info)
+            }
+            .await;
+            fallback.map_err(|_| primary_err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn inspect_cert(der: &[u8]) -> CertInfo {

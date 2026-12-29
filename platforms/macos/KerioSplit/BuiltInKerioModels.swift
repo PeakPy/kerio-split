@@ -76,6 +76,7 @@ struct BuiltInKerioState: Codable, Equatable {
     var server: String = ""
     var port: Int = 4090
     var serverIp: String = ""
+    var underlayInterface: String = ""
     var interface: String = ""
     var localIp: String = ""
     var netmask: String = ""
@@ -95,6 +96,7 @@ struct BuiltInKerioState: Codable, Equatable {
     var rxBytes: UInt64 = 0
     var txPackets: UInt64 = 0
     var rxPackets: UInt64 = 0
+    var lastUdpRxAt: UInt64 = 0
     var updatedAt: UInt64 = 0
 
     static let idle = BuiltInKerioState()
@@ -109,6 +111,7 @@ struct BuiltInKerioState: Codable, Equatable {
         case server
         case port
         case serverIp = "server_ip"
+        case underlayInterface = "underlay_interface"
         case interface
         case localIp = "local_ip"
         case netmask
@@ -128,6 +131,40 @@ struct BuiltInKerioState: Codable, Equatable {
         case rxBytes = "rx_bytes"
         case txPackets = "tx_packets"
         case rxPackets = "rx_packets"
+        case lastUdpRxAt = "last_udp_rx_at"
         case updatedAt = "updated_at"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decodeIfPresent(Int32.self, forKey: .pid) ?? 0
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "disconnected"
+        server = try c.decodeIfPresent(String.self, forKey: .server) ?? ""
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 4090
+        serverIp = try c.decodeIfPresent(String.self, forKey: .serverIp) ?? ""
+        underlayInterface = try c.decodeIfPresent(String.self, forKey: .underlayInterface) ?? ""
+        interface = try c.decodeIfPresent(String.self, forKey: .interface) ?? ""
+        localIp = try c.decodeIfPresent(String.self, forKey: .localIp) ?? ""
+        netmask = try c.decodeIfPresent(String.self, forKey: .netmask) ?? ""
+        gateway = try c.decodeIfPresent(String.self, forKey: .gateway) ?? ""
+        dns = try c.decodeIfPresent([String].self, forKey: .dns) ?? []
+        dnsSuffix = try c.decodeIfPresent(String.self, forKey: .dnsSuffix) ?? ""
+        serverRoutes = try c.decodeIfPresent([String].self, forKey: .serverRoutes) ?? []
+        serverRequestsFullTunnel = try c.decodeIfPresent(Bool.self, forKey: .serverRequestsFullTunnel) ?? false
+        protoVersion = try c.decodeIfPresent(Int.self, forKey: .protoVersion) ?? 0
+        cipher = try c.decodeIfPresent(String.self, forKey: .cipher) ?? ""
+        certSha256 = try c.decodeIfPresent(String.self, forKey: .certSha256) ?? ""
+        certMd5 = try c.decodeIfPresent(String.self, forKey: .certMd5) ?? ""
+        certSubject = try c.decodeIfPresent(String.self, forKey: .certSubject) ?? ""
+        totpUrl = try c.decodeIfPresent(String.self, forKey: .totpUrl) ?? ""
+        error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        txBytes = try c.decodeIfPresent(UInt64.self, forKey: .txBytes) ?? 0
+        rxBytes = try c.decodeIfPresent(UInt64.self, forKey: .rxBytes) ?? 0
+        txPackets = try c.decodeIfPresent(UInt64.self, forKey: .txPackets) ?? 0
+        rxPackets = try c.decodeIfPresent(UInt64.self, forKey: .rxPackets) ?? 0
+        lastUdpRxAt = try c.decodeIfPresent(UInt64.self, forKey: .lastUdpRxAt) ?? 0
+        updatedAt = try c.decodeIfPresent(UInt64.self, forKey: .updatedAt) ?? 0
     }
 }

@@ -11,16 +11,20 @@ use crate::protocol::{
 };
 use crate::tls::{connect_tls, CertInfo, VerifyMode};
 use crate::tun::{TunDevice, DEFAULT_MTU};
+use crate::underlay::{
+    connect_tcp, create_udp_socket, discover_underlay, lookup_system_ipv4, resolve_server_ipv4,
+    Underlay,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio::time::{interval, timeout, Duration, MissedTickBehavior};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UNDERLAY_FAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
 const UDP_CONNECT_RETRY: Duration = Duration::from_secs(3);
 const UDP_CONNECT_TOTAL_TIMEOUT: Duration = Duration::from_secs(21);
@@ -52,6 +56,9 @@ pub struct ConnectConfig {
     pub routes: Vec<String>,
     #[serde(default)]
     pub apply_routes: bool,
+    /// Physical underlay interface to bind transport sockets to (`"auto"` = bypass other VPNs, `"none"` = system default).
+    #[serde(default)]
+    pub bind_interface: Option<String>,
 }
 
 fn default_port() -> u16 {
@@ -69,6 +76,8 @@ pub struct RuntimeState {
     pub server: String,
     pub port: u16,
     pub server_ip: String,
+    #[serde(default)]
+    pub underlay_interface: String,
     pub interface: String,
     pub local_ip: String,
     pub netmask: String,
@@ -88,6 +97,8 @@ pub struct RuntimeState {
     pub rx_bytes: u64,
     pub tx_packets: u64,
     pub rx_packets: u64,
+    #[serde(default)]
+    pub last_udp_rx_at: u64,
     pub updated_at: u64,
 }
 
@@ -205,28 +216,27 @@ where
     F: FnOnce(&IpConfig) -> Result<IO>,
     IO: PacketIo,
 {
-    let server_ip = resolve_ipv4(&cfg.server, cfg.port).await?;
-    let remote_addr = SocketAddr::new(IpAddr::V4(server_ip), cfg.port);
-    rt.server_ip = server_ip.to_string();
-    rt.state = "connecting".into();
-    rt.write_atomic(state_path);
-    eprintln!("[keriosplit-vpn] connecting to {} ({})", cfg.server, remote_addr);
-
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(remote_addr))
-        .await
-        .map_err(|_| anyhow!("TCP connect to {} timed out", remote_addr))?
-        .with_context(|| format!("TCP connect to {} failed", remote_addr))?;
-    let _ = tcp.set_nodelay(true);
-
-    rt.state = "verifying_cert".into();
-    rt.write_atomic(state_path);
     let verify_mode = if cfg.insecure_skip_verify {
         VerifyMode::InsecureSkipVerify
     } else {
         VerifyMode::Pinned(cfg.cert_fingerprint.clone())
     };
-    let (mut tls, cert_info): (_, CertInfo) =
-        connect_tls(tcp, &cfg.server, verify_mode, CONNECT_TIMEOUT).await?;
+    let underlay = discover_underlay(cfg.bind_interface.as_deref());
+    let is_auto_bind = cfg
+        .bind_interface
+        .as_deref()
+        .map(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or(true);
+    let allow_fallback = is_auto_bind
+        && underlay
+            .as_ref()
+            .map(|u| u.external_vpn_active)
+            .unwrap_or(false);
+
+    let (server_ip, remote_addr, mut tls, cert_info, active_underlay) =
+        establish_control_channel(cfg, rt, state_path, verify_mode, underlay, allow_fallback)
+            .await?;
+
     rt.cert_sha256 = cert_info.sha256.clone();
     rt.cert_md5 = cert_info.md5.clone();
     rt.cert_subject = cert_info.subject.clone();
@@ -316,10 +326,9 @@ where
         ip_cfg.local_ip, ip_cfg.netmask, ip_cfg.gateway, ip_cfg.cep_seconds
     );
 
-    // 5. Bind UDP socket & establish UDP tunnel (send 133-byte CONNECT secret until SECRET_RECEIVED)
-    let udp = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .context("failed to bind local UDP socket")?;
+    // 5. Bind UDP socket (pinned to physical underlay when active) & establish UDP tunnel
+    let udp_underlay = active_underlay.as_ref().filter(|_| !server_ip.is_loopback());
+    let udp = create_udp_socket(udp_underlay)?;
     udp.connect(remote_addr)
         .await
         .with_context(|| format!("UDP connect to {} failed", remote_addr))?;
@@ -388,6 +397,7 @@ where
         .map(|ip| ip.to_string())
         .collect();
     rt.dns_suffix = ip_cfg.dns_suffix.clone();
+    rt.last_udp_rx_at = unix_now();
     rt.error.clear();
     rt.write_atomic(state_path);
     eprintln!(
@@ -451,6 +461,7 @@ where
                 match parse_udp_packet(&udp_buf[..n]) {
                     Ok(UdpPacket::Data { slot, payload }) => {
                         last_udp_rx = Instant::now();
+                        rt.last_udp_rx_at = unix_now();
                         match cipher.decode_udp_data(slot, payload, proto_version) {
                             Ok(Some(ipv4)) => {
                                 rt.rx_packets += 1;
@@ -467,9 +478,11 @@ where
                     }
                     Ok(UdpPacket::Keepalive) => {
                         last_udp_rx = Instant::now();
+                        rt.last_udp_rx_at = unix_now();
                     }
                     Ok(UdpPacket::Connect { .. }) => {
                         last_udp_rx = Instant::now();
+                        rt.last_udp_rx_at = unix_now();
                     }
                     Err(_) => {}
                 }
@@ -564,19 +577,116 @@ where
     loop_res
 }
 
-async fn resolve_ipv4(host: &str, port: u16) -> Result<Ipv4Addr> {
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Ok(ip);
-    }
-    let addrs = lookup_host((host, port))
-        .await
-        .with_context(|| format!("DNS lookup failed for {}", host))?;
-    for a in addrs {
-        if let IpAddr::V4(v4) = a.ip() {
-            return Ok(v4);
+async fn establish_control_channel(
+    cfg: &ConnectConfig,
+    rt: &mut RuntimeState,
+    state_path: Option<&Path>,
+    verify_mode: VerifyMode,
+    underlay: Option<Underlay>,
+    allow_fallback: bool,
+) -> Result<(
+    Ipv4Addr,
+    SocketAddr,
+    tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    CertInfo,
+    Option<Underlay>,
+)> {
+    let primary_timeout = if allow_fallback {
+        UNDERLAY_FAST_CONNECT_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
+    };
+
+    let primary = async {
+        let (server_ip, bypassed_dns) =
+            resolve_server_ipv4(&cfg.server, cfg.port, underlay.as_ref()).await?;
+        let remote_addr = SocketAddr::new(IpAddr::V4(server_ip), cfg.port);
+        let active_underlay = if server_ip.is_loopback() {
+            None
+        } else {
+            underlay.clone()
+        };
+
+        rt.server_ip = server_ip.to_string();
+        rt.underlay_interface = active_underlay
+            .as_ref()
+            .map(|u| u.interface.clone())
+            .unwrap_or_default();
+        rt.state = "connecting".into();
+        rt.write_atomic(state_path);
+
+        if let Some(ref u) = active_underlay {
+            let mode_note = if u.external_vpn_active || bypassed_dns {
+                "bypassing external VPN"
+            } else {
+                "direct underlay"
+            };
+            eprintln!(
+                "[keriosplit-vpn] connecting to {} ({}) via {} ({})",
+                cfg.server, remote_addr, u.interface, mode_note
+            );
+        } else {
+            eprintln!(
+                "[keriosplit-vpn] connecting to {} ({})",
+                cfg.server, remote_addr
+            );
         }
+
+        let tcp = connect_tcp(remote_addr, active_underlay.as_ref(), primary_timeout).await?;
+        let _ = tcp.set_nodelay(true);
+
+        rt.state = "verifying_cert".into();
+        rt.write_atomic(state_path);
+        let (tls, cert_info) =
+            connect_tls(tcp, &cfg.server, verify_mode.clone(), primary_timeout).await?;
+        Ok::<_, anyhow::Error>((server_ip, remote_addr, tls, cert_info, active_underlay))
     }
-    bail!("no IPv4 address resolved for {}", host)
+    .await;
+
+    match primary {
+        Ok(ok) => Ok(ok),
+        Err(primary_err) if allow_fallback => {
+            let msg = format!("{:#}", primary_err);
+            // Never silently bypass a TLS certificate pin mismatch.
+            if msg.contains("TLS verification failed") || msg.contains("fingerprint mismatch") {
+                return Err(primary_err);
+            }
+            if let Some(ref u) = underlay {
+                eprintln!(
+                    "[keriosplit-vpn] direct underlay via {} failed ({}); retrying via system route...",
+                    u.interface, msg
+                );
+            }
+            let fallback = async {
+                let server_ip = lookup_system_ipv4(&cfg.server, cfg.port).await?;
+                let remote_addr = SocketAddr::new(IpAddr::V4(server_ip), cfg.port);
+                rt.server_ip = server_ip.to_string();
+                rt.underlay_interface.clear();
+                rt.state = "connecting".into();
+                rt.write_atomic(state_path);
+                eprintln!(
+                    "[keriosplit-vpn] connecting to {} ({}) via system route",
+                    cfg.server, remote_addr
+                );
+                let tcp = connect_tcp(remote_addr, None, CONNECT_TIMEOUT).await?;
+                let _ = tcp.set_nodelay(true);
+                rt.state = "verifying_cert".into();
+                rt.write_atomic(state_path);
+                let (tls, cert_info) =
+                    connect_tls(tcp, &cfg.server, verify_mode, CONNECT_TIMEOUT).await?;
+                Ok::<_, anyhow::Error>((server_ip, remote_addr, tls, cert_info, None))
+            }
+            .await;
+            fallback.map_err(|fb_err| {
+                anyhow!(
+                    "{:#} (system-route fallback also failed: {:#})",
+                    primary_err,
+                    fb_err
+                )
+            })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -587,7 +697,7 @@ mod tests {
     };
     use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::sync::Arc;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::{mpsc, Mutex as AsyncMutex};
     use tokio_rustls::TlsAcceptor;
 
@@ -792,6 +902,7 @@ mod tests {
             state_file: Some(state_file.clone()),
             routes: vec![],
             apply_routes: false,
+            bind_interface: None,
         };
 
         let cli_task = tokio::spawn(async move {
@@ -878,6 +989,7 @@ mod tests {
             state_file: None,
             routes: vec![],
             apply_routes: false,
+            bind_interface: None,
         };
 
         let res = run_session(cfg, sh_rx, move |_| {

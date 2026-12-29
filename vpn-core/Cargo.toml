@@ -1,6 +1,6 @@
 [package]
 name = "keriosplit-vpn"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 description = "Clean-room cross-platform Kerio Control VPN protocol client for Kerio Split"
 license = "MIT"

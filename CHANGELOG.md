@@ -5,6 +5,16 @@ Versioning: [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-29
+
+### Fixed
+
+- Connect Kerio VPN cleanly while another VPN (Karing, Streisand, V2Box, Clash, sing-box, WireGuard, OpenVPN) is already active, fixing `TLS handshake timed out` and `TLS handshake failed: tls handshake eof`
+- Bypass external VPN Fake-IP DNS (`198.18.0.0/15`, `198.20.0.0/16`, `240.0.0.0/4`) and foreign GeoDNS by resolving the Kerio server over UDP/53 bound to the physical underlay interface
+- Pin `keriosplit-vpn` TCP control and UDP tunnel sockets to the physical underlay (`IP_BOUND_IF` on macOS, `SO_BINDTODEVICE` on Linux, `IP_UNICAST_IF` on Windows) with automatic fallback to system routing, so toggling another VPN before or after connecting does not drop Kerio
+- Preserve external VPN `0/1`, `default`, and DNS settings in macOS `split-tunnel.sh` and prioritize the live built-in `keriosplit-vpn` interface over stale interface pins
+- Prevent false-positive "Kerio not responding" alerts on ICMP-blocked corporate networks by checking the built-in engine's live UDP keepalive heartbeat (`last_udp_rx_at`)
+
 ## [1.4.0] - 2026-12-27
 
 ### Added

@@ -202,11 +202,6 @@ enum NetworkSense {
         var snap = NetworkSnapshot()
         snap.scannedAt = Date()
         snap.routesKnown = !routes.isEmpty
-        // Exact destination match: a substring test also hit routes like "10.0/16".
-        snap.fullTunnelHijack = routes.split(separator: "\n").contains { line in
-            guard let dest = line.split(whereSeparator: \.isWhitespace).first else { return false }
-            return dest == "0/1" || dest == "128.0/1"
-        }
         let builtIn = BuiltInKerioManager.readLiveState()
         let builtInAlive = BuiltInKerioManager.isEngineAlive()
         snap.kerioDaemonRunning = builtInAlive || box.daemon
@@ -218,8 +213,9 @@ enum NetworkSense {
             let label = builtIn.server.isEmpty ? "Built-in Kerio" : builtIn.server
             snap.kerioSessionConnected = true
             snap.kerioSessionLabel = label
+            let underlayNote = builtIn.underlayInterface.isEmpty ? "" : " via \(builtIn.underlayInterface)"
             snap.tunnelEvidence.append(
-                "built-in keriosplit-vpn: \(builtIn.interface) (\(builtIn.localIp) gw \(builtIn.gateway), v\(builtIn.protoVersion) \(builtIn.cipher))"
+                "built-in keriosplit-vpn: \(builtIn.interface) (\(builtIn.localIp) gw \(builtIn.gateway), v\(builtIn.protoVersion) \(builtIn.cipher)\(underlayNote))"
             )
             let builtInSession = VPNSession(
                 id: "builtin-kerio-\(label)",
@@ -239,6 +235,8 @@ enum NetworkSense {
         }
 
         parseDefaults(routes: routes, into: &snap)
+        let otherVPNConnected = snap.vpnSessions.contains { $0.isConnected && $0.kind != .kerio }
+            || (!snap.defaultInterface.isEmpty && !snap.defaultInterface.hasPrefix("en") && snap.defaultInterface != builtIn.interface)
         let utuns = ipv4TunnelIfaces(from: ifconfig)
         snap.allUtuns = utuns.sorted()
 
@@ -272,17 +270,19 @@ enum NetworkSense {
             snap.tunnelEvidence.append("routes: \(hit.matched.joined(separator: ", ")) → \(hit.iface) via \(hit.gateway)")
         }
 
-        // 2) Pin (only if still up and not outbound TUN)
+        // 2) Pin (only when a Kerio session is up or no external VPN owns the same utun)
         if snap.kerioInterface.isEmpty,
            !pinIf.isEmpty,
            !kerioIgnore.contains(pinIf),
+           (snap.kerioSessionConnected || !otherVPNConnected),
            interfaceHasIPv4(pinIf, ifconfig: ifconfig) {
             snap.kerioInterface = pinIf
             snap.tunnelEvidence.append("pin: \(pinIf)")
         }
 
-        // 3) Full-tunnel hijack iface — only if it is NOT the outbound TUN
+        // 3) Full-tunnel hijack iface — only when Kerio session is up or no external VPN is connected
         if snap.kerioInterface.isEmpty,
+           (snap.kerioSessionConnected || !otherVPNConnected),
            let fromHijack = interfaceForPrefix("0/1", routes: routes),
            !kerioIgnore.contains(fromHijack),
            !outboundIfaces.contains(fromHijack) {
@@ -306,10 +306,24 @@ enum NetworkSense {
             snap.managedRoutesPresent = []
         }
 
+        // Only count 0/1 or 128.0/1 as Kerio full-tunnel hijack when it actually points to Kerio
+        // (never treat an external VPN's 0/1 route as Kerio hijacking the default route).
+        if !snap.kerioInterface.isEmpty {
+            let h0 = interfaceForPrefix("0/1", routes: routes)
+            let h128 = interfaceForPrefix("128.0/1", routes: routes)
+            snap.fullTunnelHijack = (h0 == snap.kerioInterface) || (h128 == snap.kerioInterface)
+        } else if !otherVPNConnected {
+            let h0 = interfaceForPrefix("0/1", routes: routes)
+            let h128 = interfaceForPrefix("128.0/1", routes: routes)
+            let h0NonOut = h0.map { !outboundIfaces.contains($0) && !kerioIgnore.contains($0) } ?? false
+            let h128NonOut = h128.map { !outboundIfaces.contains($0) && !kerioIgnore.contains($0) } ?? false
+            snap.fullTunnelHijack = h0NonOut || h128NonOut
+        }
+
         // Gateway: prefer live built-in/route hit, then pin only when iface is actually up
         if snap.kerioGateway.isEmpty, !pinGw.isEmpty, !snap.kerioInterface.isEmpty {
             snap.kerioGateway = pinGw
-        } else if snap.kerioGateway.isEmpty, let gw = gatewayForPrefix("0/1", routes: routes) {
+        } else if snap.kerioGateway.isEmpty, snap.fullTunnelHijack, let gw = gatewayForPrefix("0/1", routes: routes) {
             snap.kerioGateway = gw
         } else if snap.kerioGateway.isEmpty, !snap.kerioInterface.isEmpty {
             snap.kerioGateway = gatewayFromIface(snap.kerioInterface, ifconfig: ifconfig, routes: routes)

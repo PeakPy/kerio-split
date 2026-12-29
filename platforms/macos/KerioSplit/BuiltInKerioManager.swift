@@ -375,6 +375,7 @@ enum BuiltInKerioManager {
             "gateway=\(live.gateway)",
             "proto=v\(live.protoVersion)",
             "cipher=\(live.cipher)",
+            "underlay=\(live.underlayInterface)",
             "profiles=\(store.profiles.count)"
         ]
         if !live.error.isEmpty {

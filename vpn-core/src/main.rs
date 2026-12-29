@@ -5,6 +5,7 @@ mod crypto;
 mod protocol;
 mod tls;
 mod tun;
+mod underlay;
 
 use anyhow::{anyhow, bail, Context, Result};
 use client::{run_client, ConnectConfig};
@@ -52,9 +53,9 @@ fn print_usage() {
     eprintln!(
         "keriosplit-vpn {}\n\
          Usage:\n\
-         \x20 keriosplit-vpn probe-cert --server HOST [--port 4090] [--timeout 10]\n\
+         \x20 keriosplit-vpn probe-cert --server HOST [--port 4090] [--timeout 10] [--bind-interface auto|IFACE|none]\n\
          \x20 keriosplit-vpn connect --config FILE\n\
-         \x20 keriosplit-vpn connect --server HOST [--port 4090] --username USER [--password-stdin | KERIO_VPN_PASSWORD] --cert-sha256 FP [--state-file PATH] [--routes CIDR,...]\n\
+         \x20 keriosplit-vpn connect --server HOST [--port 4090] --username USER [--password-stdin | KERIO_VPN_PASSWORD] --cert-sha256 FP [--state-file PATH] [--routes CIDR,...] [--bind-interface auto|IFACE|none]\n\
          \x20 keriosplit-vpn version",
         VERSION
     );
@@ -64,6 +65,7 @@ async fn cmd_probe_cert(args: &[String]) -> Result<()> {
     let mut server = String::new();
     let mut port: u16 = protocol::DEFAULT_PORT;
     let mut timeout_secs: u64 = 10;
+    let mut bind_interface: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -88,6 +90,14 @@ async fn cmd_probe_cert(args: &[String]) -> Result<()> {
                     .parse()
                     .context("invalid --timeout")?;
             }
+            "--bind-interface" | "-b" => {
+                i += 1;
+                bind_interface = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("--bind-interface needs value"))?,
+                );
+            }
             other => bail!("unknown flag for probe-cert: {}", other),
         }
         i += 1;
@@ -97,7 +107,13 @@ async fn cmd_probe_cert(args: &[String]) -> Result<()> {
         bail!("--server is required");
     }
     let (host, parsed_port) = split_host_port(&server, port);
-    let info = tls::probe_certificate(&host, parsed_port, Duration::from_secs(timeout_secs)).await?;
+    let info = tls::probe_certificate(
+        &host,
+        parsed_port,
+        Duration::from_secs(timeout_secs),
+        bind_interface.as_deref(),
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&info)?);
     Ok(())
 }
@@ -114,6 +130,7 @@ async fn cmd_connect(args: &[String]) -> Result<()> {
     let mut routes: Vec<String> = Vec::new();
     let mut apply_routes = false;
     let mut mtu: u16 = tun::DEFAULT_MTU;
+    let mut bind_interface: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -184,6 +201,14 @@ async fn cmd_connect(args: &[String]) -> Result<()> {
                     .parse()
                     .context("invalid --mtu")?;
             }
+            "--bind-interface" | "-b" => {
+                i += 1;
+                bind_interface = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or_else(|| anyhow!("--bind-interface needs value"))?,
+                );
+            }
             "--ephemeral-config" => {
                 // handled below
             }
@@ -205,6 +230,9 @@ async fn cmd_connect(args: &[String]) -> Result<()> {
         if let Some(sf) = state_file {
             parsed.state_file = Some(sf);
         }
+        if let Some(bi) = bind_interface {
+            parsed.bind_interface = Some(bi);
+        }
         parsed
     } else {
         let (host, p) = split_host_port(&server, port);
@@ -219,6 +247,7 @@ async fn cmd_connect(args: &[String]) -> Result<()> {
             state_file,
             routes,
             apply_routes,
+            bind_interface,
         }
     };
 
